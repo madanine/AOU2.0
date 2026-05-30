@@ -1,11 +1,19 @@
 ﻿import React, { useState } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
+import { supabaseService } from '@/lib/supabaseService';
 import { User } from '@/types';
 import { Plus, Shield, X, Save, Edit3, Trash2, Key, Lock, CheckSquare, CheckCircle, AlertTriangle, AlertCircle, FileSpreadsheet } from 'lucide-react';
+import { logAudit } from '@/lib/auditLog';
 
 const AdminManagement: React.FC = () => {
   const { user: currentUser, lang, t } = useApp();
+  // ✅ aouadmin فقط يمنح/يسحب الصلاحيات الحساسة (createAdmin/deleteAdmin/passwords)
+  const isMasterAdmin = currentUser?.universityId === 'aouadmin';
+  const currentPerms = (currentUser?.permissions || {}) as NonNullable<User['permissions']>;
+  const legacyManage = currentPerms.manageAdmins === true;  // حسابات قديمة
+  const canCreateAdmin = isMasterAdmin || currentPerms.createAdmin === true || legacyManage;
+  const canDeleteAdmin = isMasterAdmin || currentPerms.deleteAdmin === true || legacyManage;
   const [users, setUsersState] = useState<any[]>(storage.getUsers());
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -29,10 +37,23 @@ const AdminManagement: React.FC = () => {
     exportData: true,
     siteSettings: true,
     exams: true,
-    assignments: true,   // مضاف
-    grading: true,       // مضاف
-    transcripts: true,   // مضاف
-    manageAdmins: false
+    assignments: true,
+    grading: true,
+    transcripts: true,
+    // ✅ طلبات الطلاب واعتراضات الدرجات
+    requests: true,
+    appeals: true,
+    // ✅ التقويم والإشعارات
+    calendar: true,
+    notifications: true,
+    // ✅ AOU 2.0: صلاحيتا إدارة المسؤولين — مفصولتان
+    createAdmin: false,
+    deleteAdmin: false,
+    // ✅ AOU 2.0: صلاحية جديدة — تغيير كلمات مرور الطلاب
+    //    aouadmin أو admin مع full_access يحصلون عليها تلقائياً.
+    //    admin بهذه الصلاحية فقط (بدون full_access) → يغير password الطلاب
+    //    دون الاطلاع على القديم (Reset only).
+    passwords: false
   };
 
   const [formData, setFormData] = useState({
@@ -58,7 +79,14 @@ const AdminManagement: React.FC = () => {
     assignments: lang === 'AR' ? 'التكليفات' : 'Assignments',
     grading: lang === 'AR' ? 'التصحيح' : 'Grading',
     transcripts: lang === 'AR' ? 'السجلات الأكاديمية' : 'Transcripts',
-    manageAdmins: lang === 'AR' ? 'إدارة المسؤولين' : 'Manage Admins',
+    requests: lang === 'AR' ? 'طلبات الطلاب' : 'Student Requests',
+    appeals: lang === 'AR' ? 'اعتراضات الدرجات' : 'Grade Appeals',
+    calendar: lang === 'AR' ? 'إدارة التقويم' : 'Calendar',
+    notifications: lang === 'AR' ? 'الإشعارات' : 'Notifications',
+    createAdmin: lang === 'AR' ? 'إنشاء مسؤولين' : 'Create Admins',
+    deleteAdmin: lang === 'AR' ? 'حذف مسؤولين' : 'Delete Admins',
+    manageAdmins: lang === 'AR' ? 'إدارة المسؤولين (قديم)' : 'Manage Admins (legacy)',
+    passwords: lang === 'AR' ? 'تغيير كلمات مرور الطلاب' : 'Reset Student Passwords',
     canAccessRegistry: t.registryAccess
   };
 
@@ -96,12 +124,12 @@ const AdminManagement: React.FC = () => {
   const handleDeleteTrigger = (id: string) => {
     if (currentUser?.id === id) {
       setShowToast({ show: true, msg: lang === 'AR' ? 'لا يمكنك حذف حسابك الحالي' : 'You cannot delete your current account', type: 'error' });
-      setTimeout(() => setShowToast({ ...showToast, show: false }), 3000);
+      setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
       return;
     }
     if (id === 'aouadmin' || users.find(u => u.id === id)?.universityId === 'aouadmin') {
       setShowToast({ show: true, msg: lang === 'AR' ? 'لا يمكنك حذف الأدمن الرئيسي' : 'You cannot delete the primary admin', type: 'error' });
-      setTimeout(() => setShowToast({ ...showToast, show: false }), 3000);
+      setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
       return;
     }
     setDeleteId(id);
@@ -110,13 +138,16 @@ const AdminManagement: React.FC = () => {
   const confirmDelete = async () => {
     if (!deleteId) return;
     try {
+      const target = users.find(u => u.id === deleteId);
       const updatedList = await storage.deleteUser(deleteId);
       setUsersState(updatedList);
+      if (currentUser) logAudit({ adminId: currentUser.id, adminName: currentUser.fullName, action: 'delete_admin', targetType: 'admin', targetId: deleteId, details: { targetName: target?.fullName } });
       setDeleteId(null);
       setShowToast({ show: true, msg: lang === 'AR' ? 'تم حذف المسؤول نهائياً' : 'Admin Deleted Permanently', type: 'success' });
-      setTimeout(() => setShowToast({ ...showToast, show: false }), 3000);
+      setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
     } catch (err) {
-      alert(lang === 'AR' ? 'فشل الحذف من السحابة' : 'Failed to delete from cloud');
+      setShowToast({ show: true, msg: lang === 'AR' ? 'فشل الحذف من السحابة' : 'Failed to delete from cloud', type: 'error' });
+      setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
     }
   };
 
@@ -133,34 +164,107 @@ const AdminManagement: React.FC = () => {
     e.preventDefault();
     setIsSaving(true);
     try {
+      const email = formData.email || `${formData.universityId}@admin.aou.edu`;
       const existingUser = editingId ? users.find(u => u.id === editingId) : null;
+
+      // ✅ صد دفاعي: غير aouadmin لا يستطيع منح/سحب الصلاحيات الحساسة ولا full_access.
+      //    احتفظ بالقيمة السابقة (تعديل) أو false (إضافة).
+      //    السيرفر (Edge + admin_upsert_profile) يفرض نفس القاعدة — هذا للواجهة فقط.
+      const safePermissions = { ...formData.permissions };
+      let safeFullAccess = formData.fullAccess;
+      let safeCanAccessRegistry = formData.canAccessRegistry;
+      if (!isMasterAdmin) {
+        const previous = (existingUser?.permissions as Record<string, boolean> | undefined) || {};
+        safePermissions.passwords = previous.passwords === true;
+        safePermissions.createAdmin = previous.createAdmin === true;
+        safePermissions.deleteAdmin = previous.deleteAdmin === true;
+        (safePermissions as Record<string, boolean>).manageAdmins = previous.manageAdmins === true;
+        safeFullAccess = editingId ? (existingUser?.fullAccess === true) : false;
+        safeCanAccessRegistry = editingId ? (existingUser?.canAccessRegistry === true) : false;
+      }
+
+      if (!editingId) {
+        // ✅ AOU 2.0: إنشاء admin جديد عبر Edge Function admin-create-user
+        if (!formData.password) {
+          setShowToast({ show: true, msg: lang === 'AR' ? 'كلمة المرور مطلوبة' : 'Password required', type: 'error' });
+          setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
+          setIsSaving(false);
+          return;
+        }
+
+        const result = await supabaseService.adminCreateUser({
+          email,
+          password: formData.password,
+          userData: {
+            full_name: formData.fullName,
+            university_id: formData.universityId,
+            role: 'admin',
+            admin_permissions: safePermissions,
+            full_access: safeFullAccess,
+            can_access_registry: safeCanAccessRegistry
+          }
+        });
+
+        const newAdmin: User = {
+          id: result.user.id,
+          email,
+          fullName: formData.fullName,
+          universityId: formData.universityId,
+          role: 'admin',
+          fullAccess: safeFullAccess,
+          canAccessRegistry: safeCanAccessRegistry,
+          permissions: safePermissions,
+          isDisabled: false,
+          createdAt: new Date().toISOString()
+        };
+        if (currentUser) logAudit({ adminId: currentUser.id, adminName: currentUser.fullName, action: 'create_admin', targetType: 'admin', targetId: result.user.id, details: { newAdminName: formData.fullName, permissions: safePermissions } });
+        setUsersState([...users, newAdmin]);
+        setIsModalOpen(false);
+        setShowToast({ show: true, msg: lang === 'AR' ? 'تم إنشاء حساب المسؤول بنجاح' : 'Admin created successfully', type: 'success' });
+        setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
+        return;
+      }
+
+      // ✅ تعديل admin موجود
       const userToSave: User = {
-        id: editingId || crypto.randomUUID(),
+        ...existingUser,
+        id: editingId,
         fullName: formData.fullName,
         universityId: formData.universityId,
-        password: formData.password,
-        email: formData.email || `${formData.universityId}@admin.aou.edu`,
+        password: formData.password || existingUser?.password,
+        email,
         role: 'admin' as const,
-        fullAccess: formData.fullAccess,
-        canAccessRegistry: formData.canAccessRegistry,
-        permissions: formData.permissions,
+        fullAccess: safeFullAccess,
+        canAccessRegistry: safeCanAccessRegistry,
+        permissions: safePermissions,
         createdAt: existingUser?.createdAt || new Date().toISOString()
       };
 
       const updatedList = await storage.saveUser(userToSave);
+      if (currentUser) logAudit({ adminId: currentUser.id, adminName: currentUser.fullName, action: 'edit_admin_permissions', targetType: 'admin', targetId: editingId!, details: { targetName: formData.fullName, permissions: safePermissions, fullAccess: formData.fullAccess } });
+
+      if (formData.password && userToSave.id) {
+        await supabaseService.adminResetUserPassword(userToSave.id, formData.password);
+      }
+
       setUsersState(updatedList);
       setIsModalOpen(false);
-      setShowToast({ show: true, msg: lang === 'AR' ? 'تم حفظ التغييرات ومزامنتها' : 'Changes Saved & Synced', type: 'success' });
-      setTimeout(() => setShowToast({ ...showToast, show: false }), 3000);
-    } catch (err) {
+      setShowToast({ show: true, msg: lang === 'AR' ? 'تم حفظ التغييرات' : 'Changes Saved', type: 'success' });
+      setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
+    } catch (err: any) {
       console.error('Save failed:', err);
-      alert(lang === 'AR' ? 'فشل حفظ البيانات في السحابة.' : 'Failed to save to cloud.');
+      const msg = err?.message || '';
+      const errMsg = (msg.includes('already exists') || msg.includes('University ID'))
+        ? (lang === 'AR' ? 'الإيميل أو الرقم الجامعي مستخدم' : 'Email or ID already exists')
+        : (lang === 'AR' ? 'فشل حفظ البيانات' : 'Failed to save');
+      setShowToast({ show: true, msg: errMsg, type: 'error' });
+      setTimeout(() => setShowToast(prev => ({ ...prev, show: false })), 3000);
     } finally {
       setIsSaving(false);
     }
   };
 
-  if (currentUser?.universityId !== 'aouadmin' && !currentUser?.permissions?.manageAdmins) {
+  if (!isMasterAdmin && !canCreateAdmin && !canDeleteAdmin) {
     return (
       <div className="flex flex-col items-center justify-center h-[60vh] text-center space-y-4">
         <div className="w-20 h-20 bg-red-500/10 text-red-500 rounded-3xl flex items-center justify-center animate-bounce border border-red-500/20 shadow-sm">
@@ -188,9 +292,11 @@ const AdminManagement: React.FC = () => {
           <h1 className="text-title tracking-tight">{lang === 'AR' ? 'إدارة المسؤولين' : 'Admin Management'}</h1>
           <p className="font-medium text-text-secondary mt-1">{lang === 'AR' ? 'إنشاء حسابات مسؤولين فرعيين بصلاحيات محددة' : 'Create sub-admin accounts with specific permissions'}</p>
         </div>
-        <button onClick={openAdd} className="bg-gold-gradient text-white px-6 py-3 rounded-2xl font-black shadow-premium hover:shadow-premium-hover transition-all active:scale-95 flex items-center gap-2 uppercase tracking-widest text-sm w-full md:w-auto justify-center">
-          <Plus size={20} /> {lang === 'AR' ? 'إضافة مسؤول' : 'Add Admin'}
-        </button>
+        {canCreateAdmin && (
+          <button onClick={openAdd} className="bg-gold-gradient text-white px-6 py-3 rounded-2xl font-black shadow-premium hover:shadow-premium-hover transition-all active:scale-95 flex items-center gap-2 uppercase tracking-widest text-sm w-full md:w-auto justify-center">
+            <Plus size={20} /> {lang === 'AR' ? 'إضافة مسؤول' : 'Add Admin'}
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
@@ -201,8 +307,12 @@ const AdminManagement: React.FC = () => {
                 <Shield size={24} />
               </div>
               <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                <button onClick={() => openEdit(adm)} className="p-2 text-text-secondary hover:text-primary hover:bg-primary/10 rounded-lg transition-colors border border-transparent hover:border-primary/20"><Edit3 size={18} /></button>
-                <button onClick={() => handleDeleteTrigger(adm.id)} className="p-2 text-text-secondary hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-colors border border-transparent hover:border-red-500/20"><Trash2 size={18} /></button>
+                {canCreateAdmin && (
+                  <button onClick={() => openEdit(adm)} className="p-2 text-text-secondary hover:text-primary hover:bg-primary/10 rounded-lg transition-colors border border-transparent hover:border-primary/20"><Edit3 size={18} /></button>
+                )}
+                {canDeleteAdmin && currentUser?.id !== adm.id && adm.universityId !== 'aouadmin' && (
+                  <button onClick={() => handleDeleteTrigger(adm.id)} className="p-2 text-text-secondary hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-colors border border-transparent hover:border-red-500/20"><Trash2 size={18} /></button>
+                )}
               </div>
             </div>
 
@@ -248,7 +358,7 @@ const AdminManagement: React.FC = () => {
                 <label className="text-[10px] font-black uppercase tracking-widest ml-1 text-text-secondary">{lang === 'AR' ? 'كلمة المرور' : 'Password'}</label>
                 <div className="relative">
                   <Key className="absolute left-3 top-1/2 -translate-y-1/2 text-text-secondary" size={16} />
-                  <input required value={formData.password} onChange={e => setFormData({ ...formData, password: e.target.value })} className="w-full pl-10 pr-4 py-3 bg-surface border border-border rounded-xl outline-none font-bold text-sm text-text-primary focus:ring-2 focus:ring-primary transition-all" />
+                  <input required={!editingId} placeholder={editingId ? (lang === 'AR' ? 'اتركها فارغة للإبقاء على الحالية' : 'Leave empty to keep current') : ''} value={formData.password} onChange={e => setFormData({ ...formData, password: e.target.value })} className="w-full pl-10 pr-4 py-3 bg-surface border border-border rounded-xl outline-none font-bold text-sm text-text-primary focus:ring-2 focus:ring-primary transition-all" />
                 </div>
               </div>
 
@@ -274,7 +384,9 @@ const AdminManagement: React.FC = () => {
                 <div className="space-y-3 pt-2">
                   <label className="text-[10px] font-black uppercase tracking-widest ml-1 text-text-secondary">{lang === 'AR' ? 'تحديد الصلاحيات' : 'Set Permissions'}</label>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {formData.permissions && Object.keys(formData.permissions).map(key => (
+                    {formData.permissions && Object.keys(formData.permissions)
+                      .filter(key => isMasterAdmin || !['passwords', 'createAdmin', 'deleteAdmin', 'manageAdmins'].includes(key))
+                      .map(key => (
                       <button key={key} type="button" onClick={() => togglePermission(key)} className={`flex items-center gap-3 p-3 rounded-xl border text-left transition-all ${formData.permissions && (formData.permissions as any)[key] ? 'bg-card border-primary text-primary shadow-sm' : 'bg-surface border-border text-text-secondary hover:bg-card'}`}>
                         <div className={`w-5 h-5 rounded-lg border flex items-center justify-center transition-colors ${formData.permissions && (formData.permissions as any)[key] ? 'bg-primary border-primary text-white' : 'bg-card border-border text-transparent'}`}>
                           {formData.permissions && (formData.permissions as any)[key] && <CheckSquare size={14} />}

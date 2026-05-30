@@ -1,11 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
-import { supabase } from '@/lib/supabase';
 import { supabaseService } from '@/lib/supabaseService';
-import { User, Language } from '@/types';
+import { Language } from '@/types';
 import { User as UserIcon, ShieldAlert, Sun, Moon, LogIn, Eye, EyeOff } from 'lucide-react';
+import { checkRateLimit, recordFailedAttempt, resetRateLimit } from '@/lib/rateLimit';
+
+// ============================================================================
+// ✅ AOU 2.0 Login — Supabase Auth فقط
+// ============================================================================
+// بعد aou2_01_create_auth_accounts.sql، كل المستخدمين عندهم Auth account حقيقي.
+// لا نحتاج fallback لـ local cache أو login_by_credentials RPC.
+// كل المستخدمين يدخلون عبر signInWithPassword.
+// ============================================================================
 
 const LoginPage: React.FC = () => {
   const { setUser, t, lang, setLang, settings, isDarkMode, toggleDarkMode } = useApp();
@@ -15,119 +23,92 @@ const LoginPage: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setInterval(() => setCooldown(p => p <= 1 ? 0 : p - 1), 1000);
+    return () => clearInterval(timer);
+  }, [cooldown]);
+
+  // ✅ رسالة توضّح سبب الإخراج القسري (حذف/إيقاف/تغيير رمز) بعد إعادة التحميل
+  useEffect(() => {
+    let reason: string | null = null;
+    try { reason = sessionStorage.getItem('aou_forced_logout'); sessionStorage.removeItem('aou_forced_logout'); } catch { }
+    if (!reason) return;
+    const isAR = lang === 'AR';
+    if (reason === 'deleted') setError(isAR ? 'تم حذف حسابك. تواصل مع الإدارة.' : 'Your account has been deleted. Contact administration.');
+    else if (reason === 'disabled') setError(isAR ? 'تم إيقاف حسابك. تواصل مع الإدارة.' : 'Your account has been disabled. Contact administration.');
+    else if (reason === 'revoked') setError(isAR ? 'تم تغيير بيانات دخولك. سجّل الدخول من جديد.' : 'Your login credentials changed. Please sign in again.');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    const rl = checkRateLimit('login');
+    if (!rl.allowed) {
+      setCooldown(rl.remainingSeconds);
+      setError(lang === 'AR' ? `محاولات كثيرة — انتظر ${rl.remainingSeconds} ثانية` : `Too many attempts — wait ${rl.remainingSeconds}s`);
+      return;
+    }
+
     setIsLoading(true);
     setError('');
 
     try {
+      // الـ identifier ممكن يكون email أو university_id
       const email = identifier.includes('@') ? identifier : `${identifier}@aou.edu`;
 
-      let authUser = null;
+      let authUser;
       try {
         authUser = await supabaseService.signIn(email, password);
-      } catch (e) {
-        console.log('Auth failed, trying fallback');
-      }
-
-      if (authUser) {
-        try {
-          const profile = await supabaseService.getProfile(authUser.id);
-          if (!profile) throw new Error('Profile missing');
-
-          if (profile.isDisabled) {
-            setError(t.accountDisabledMsg);
-            await supabaseService.signOut();
-            return;
-          }
-          setUser(profile);
-          const target = profile.role === 'admin' ? '/admin/dashboard' :
-            profile.role === 'supervisor' ? '/supervisor/attendance' :
-              '/student/registration';
-          navigate(target);
-          return;
-        } catch (profileErr) {
-          console.error('Profile fetch error, attempting auto-repair:', profileErr);
-          
-          // AUTO-REPAIR LOGIC: If profile is missing but we have Auth metadata, recreate the profile.
-          const metadata = (authUser as any).user_metadata;
-          if (metadata && metadata.university_id) {
-            try {
-              // Re-run the sign-up logic to create/fix the profile and registry
-              await supabaseService.signUp(authUser.email!, '', metadata); // Password empty since we are already authenticated
-              await supabaseService.markUniversityIdAsUsed(metadata.university_id, authUser.id);
-              
-              // Try fetching again
-              const fixedProfile = await supabaseService.getProfile(authUser.id);
-              setUser(fixedProfile);
-              navigate(fixedProfile.role === 'admin' ? '/admin/dashboard' : '/student/registration');
-              return;
-            } catch (repairErr) {
-              console.error('Auto-repair failed:', repairErr);
-            }
-          }
-
-          setError(lang === 'AR' ? 'حسابك محذوف أو غير نشط' : 'Account invalid or deleted');
-          await supabaseService.signOut();
-          return;
-        }
-      }
-
-      let users = storage.getUsers();
-      let foundUser = users.find(u =>
-        (u.email === identifier || u.universityId === identifier || u.email === `${identifier}@aou.edu`) &&
-        u.password === password
-      );
-
-      if (!foundUser) {
-        try {
-          const { data: remoteUser } = await supabase
-            .from('profiles')
-            .select('*')
-            .or(`university_id.eq.${identifier},email.eq.${identifier},email.eq.${identifier}@aou.edu,email.eq.${identifier}@admin.aou.edu`)
-            .single();
-
-          if (remoteUser && remoteUser.password === password) {
-            foundUser = {
-              ...remoteUser,
-              fullName: remoteUser.full_name,
-              universityId: remoteUser.university_id,
-              password: remoteUser.password,
-              nationality: remoteUser.nationality,
-              dateOfBirth: remoteUser.date_of_birth,
-              passportNumber: remoteUser.passport_number,
-              gender: remoteUser.gender || undefined,
-              assignedCourses: remoteUser.assigned_courses,
-              supervisorPermissions: remoteUser.supervisor_permissions,
-              permissions: remoteUser.admin_permissions,
-              fullAccess: remoteUser.full_access,
-              canAccessRegistry: remoteUser.can_access_registry,
-              isDisabled: remoteUser.is_disabled,
-              createdAt: remoteUser.created_at
-            } as User;
-
-            storage.setUsers([...users, foundUser], false);
-          }
-        } catch (e) {
-          console.error('Remote profile fetch failed:', e);
-        }
-      }
-
-      if (foundUser) {
-        if (foundUser.isDisabled) {
-          setError(t.accountDisabledMsg);
-          return;
-        }
-        setUser(foundUser);
-        storage.setAuthUser(foundUser);
-        const target = foundUser.role === 'admin' ? '/admin/dashboard' :
-          foundUser.role === 'supervisor' ? '/supervisor/attendance' :
-            '/student/registration';
-        navigate(target);
-      } else {
+      } catch (authErr: any) {
+        recordFailedAttempt('login');
+        const rl = checkRateLimit('login');
+        if (!rl.allowed) setCooldown(rl.remainingSeconds);
         setError(lang === 'AR' ? 'بيانات الاعتماد غير صالحة' : 'Invalid credentials');
+        return;
       }
+
+      if (!authUser) {
+        recordFailedAttempt('login');
+        setError(lang === 'AR' ? 'بيانات الاعتماد غير صالحة' : 'Invalid credentials');
+        return;
+      }
+
+      // جلب profile — لو فشل، اعتبر الحساب محذوفاً ولا تُعد بعثه تلقائياً.
+      // (auto-repair السابق كان يُلغي حذف الأدمن للطلاب صامتاً.)
+      let profile;
+      try {
+        profile = await supabaseService.getProfile(authUser.id);
+      } catch (profileErr) {
+        console.error('Profile fetch error:', profileErr);
+        setError(lang === 'AR' ? 'حسابك محذوف أو غير نشط' : 'Account invalid or deleted');
+        await supabaseService.signOut();
+        return;
+      }
+
+      if (!profile) {
+        setError(lang === 'AR' ? 'حسابك محذوف أو غير نشط' : 'Account invalid or deleted');
+        await supabaseService.signOut();
+        return;
+      }
+
+      if (profile.isDisabled) {
+        setError(t.accountDisabledMsg);
+        await supabaseService.signOut();
+        return;
+      }
+
+      resetRateLimit('login');
+      setUser(profile);
+      localStorage.removeItem('last_sync_time');
+
+      const target = profile.role === 'admin' ? '/admin/dashboard' :
+        profile.role === 'supervisor' ? '/supervisor/attendance' :
+          '/student/registration';
+      navigate(target);
     } catch (err: any) {
       console.error('Login error:', err);
       setError(lang === 'AR' ? 'بيانات الاعتماد غير صالحة' : 'Invalid credentials');
@@ -143,8 +124,7 @@ const LoginPage: React.FC = () => {
   const inputClasses = "w-full pl-12 pr-4 py-4 bg-transparent border border-border rounded-2xl focus:ring-2 focus:ring-primary focus:bg-surface outline-none transition-all text-sm font-bold text-text-primary placeholder:opacity-50";
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center bg-background p-4 relative overflow-hidden">
-      {/* Background Depth Effect */}
+    <div className="min-h-dvh flex flex-col items-center justify-center bg-background p-4 relative overflow-y-auto">
       <div className="absolute inset-0 bg-premium-radial opacity-60 pointer-events-none"></div>
 
       <div className="w-full max-w-md z-10 my-auto">
@@ -170,14 +150,14 @@ const LoginPage: React.FC = () => {
 
           <form onSubmit={handleLogin} className="p-10 pt-4 space-y-6 relative">
             {error && (
-              <div className="p-4 bg-red-50 text-red-600 text-xs font-black rounded-Xl border border-red-100 text-center uppercase flex items-center justify-center gap-2 dark:bg-red-500/10 dark:border-red-500/20">
+              <div className="p-4 bg-red-50 text-red-600 text-xs font-black rounded-xl border border-red-100 text-center uppercase flex items-center justify-center gap-2 dark:bg-red-500/10 dark:border-red-500/20">
                 <ShieldAlert size={16} />
                 {error}
               </div>
             )}
 
             <div className="space-y-1">
-              <label className="text-[10px] font-black uppercase ml-1 block text-text-secondary">
+              <label className="text-[10px] font-black uppercase ms-1 block text-text-secondary">
                 {t.universityId} / {t.email}
               </label>
               <div className="relative group">
@@ -185,6 +165,7 @@ const LoginPage: React.FC = () => {
                 <input
                   type="text"
                   required
+                  autoComplete="username"
                   value={identifier}
                   onChange={(e) => setIdentifier(forceWesternNumerals(e.target.value))}
                   className={inputClasses}
@@ -194,10 +175,11 @@ const LoginPage: React.FC = () => {
             </div>
 
             <div className="space-y-1">
-              <label className="text-[10px] font-black uppercase ml-1 block text-text-secondary">{t.password}</label>
+              <label className="text-[10px] font-black uppercase ms-1 block text-text-secondary">{t.password}</label>
               <div className="relative group">
                 <input
                   type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -216,10 +198,10 @@ const LoginPage: React.FC = () => {
 
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || cooldown > 0}
               className="w-full py-4 text-white font-black uppercase tracking-widest rounded-2xl shadow-premium hover:shadow-premium-hover bg-gold-gradient active:scale-[0.98] transition-all flex items-center justify-center gap-3 disabled:opacity-50"
             >
-              {isLoading ? (lang === 'AR' ? 'جاري التحقق...' : 'Verifying...') : (lang === 'AR' ? 'تسجيل الدخول' : 'Sign In')}
+              {cooldown > 0 ? `${cooldown}s` : isLoading ? (lang === 'AR' ? 'جاري التحقق...' : 'Verifying...') : (lang === 'AR' ? 'تسجيل الدخول' : 'Sign In')}
               {!isLoading && <LogIn size={20} className={lang === 'AR' ? 'rotate-180' : ''} />}
             </button>
 

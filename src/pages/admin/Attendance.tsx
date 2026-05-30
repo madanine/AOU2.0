@@ -4,12 +4,19 @@ import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { Course, User, Enrollment, AttendanceRecord, ParticipationRecord } from '@/types';
 import { BookOpen, CheckCircle, XCircle, Save, Download, Undo2, AlertTriangle, Check, Minus, FileStack, User as UserIcon, Search, Star } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { compareArabicNames } from '@/lib/sortUtils';
+import { logAudit } from '@/lib/auditLog';
+
+// ✅ AOU 2.0: helper لجلب الطلاب مرتبين أبجدياً (أ-ي)
+const getSortedStudents = () =>
+  storage.getUsers()
+    .filter(u => u.role === 'student')
+    .sort((a, b) => compareArabicNames(a.fullName, b.fullName));
 
 const AdminAttendance: React.FC = () => {
   const { user, t, translate, lang, settings, dataReady } = useApp();
   const [courses, setCourses] = useState<Course[]>(storage.getCourses());
-  const [students, setStudents] = useState<User[]>(storage.getUsers().filter(u => u.role === 'student'));
+  const [students, setStudents] = useState<User[]>(getSortedStudents());
   const [enrollments, setEnrollments] = useState<Enrollment[]>(storage.getEnrollments());
   
   const [viewMode, setViewMode] = useState<'course' | 'student'>('course');
@@ -31,8 +38,8 @@ const AdminAttendance: React.FC = () => {
   const [participationUndoStack, setParticipationUndoStack] = useState<ParticipationRecord | null>(null);
   
   // Debounce refs
-  const attendanceSaveTimer = useRef<ReturnType<typeof setTimeout>>();
-  const participationSaveTimer = useRef<ReturnType<typeof setTimeout>>();
+  const attendanceSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const participationSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const isFirstAttendanceRender = useRef(true);
   const isFirstParticipationRender = useRef(true);
   const isDirty = useRef(false);
@@ -59,7 +66,7 @@ const AdminAttendance: React.FC = () => {
   useEffect(() => {
     const handleUpdate = () => {
       setCourses(storage.getCourses());
-      setStudents(storage.getUsers().filter(u => u.role === 'student'));
+      setStudents(getSortedStudents());
       setEnrollments(storage.getEnrollments());
       // Only update attendance/participation if we are NOT dirty AND NOT in the middle of a sync.
       // isSyncing protects against Realtime/secondary-sync callbacks overwriting freshly saved data.
@@ -163,30 +170,36 @@ const AdminAttendance: React.FC = () => {
       .filter(c => c && (user?.role === 'admin' || user?.assignedCourses?.includes(c.id))) as Course[]
     : [];
 
-  const lectures = Array.from({ length: 12 }, (_, i) => i + 1);
   const currentCourse = courses.find(c => c.id === selectedCourseId);
+  // ✅ AOU 2.0: عدد المحاضرات ديناميكي (من المادة أو الفصل أو 12 default)
+  const activeSemesterObj = storage.getSemesters().find(s => s.id === settings.activeSemesterId);
+  const effectiveLectureCount = currentCourse?.lectureCount
+    ?? activeSemesterObj?.lectureCount
+    ?? 12;
+  const lectures = Array.from({ length: effectiveLectureCount }, (_, i) => i + 1);
 
-  // Filter students: they must be enrolled in the SELECTED course AND SELECTED semester
-  const enrolledStudentsRaw = students.filter(s =>
-    enrollments.some(e =>
-      e.studentId === s.id &&
-      e.courseId === selectedCourseId &&
-      (!activeSemId || e.semesterId === activeSemId)
-    )
-  );
-
-  const enrolledStudents = [...enrolledStudentsRaw].sort((a, b) => {
+  // ✅ AOU 2.0 perf: useMemo لتجنب إعادة الحساب في كل render
+  //    الـ enrolledStudents يُحسب فقط عند تغيير المادة أو الطلاب أو enrollments أو الفصل
+  const enrolledStudents = React.useMemo(() => {
+    const filtered = students.filter(s =>
+      enrollments.some(e =>
+        e.studentId === s.id &&
+        e.courseId === selectedCourseId &&
+        (!activeSemId || e.semesterId === activeSemId)
+      )
+    );
+    // ✅ AOU 2.0: ترتيب أبجدي default (Intl Collator في sortUtils)
     if (sortOrder === 'A-Z') {
-      return a.fullName.localeCompare(b.fullName, 'ar');
+      return [...filtered].sort((a, b) => a.fullName.localeCompare(b.fullName, 'ar'));
     }
-    return 0;
-  });
+    return filtered;
+  }, [students, enrollments, selectedCourseId, activeSemId, sortOrder]);
 
   const handleToggle = (studentId: string, lectureIdx: number, courseId: string = selectedCourseId) => {
     isDirty.current = true;
     setAttendance(prev => {
       const courseRecord = prev[courseId] || {};
-      const studentArr = [...(courseRecord[studentId] || Array(12).fill(null))];
+      const studentArr = [...(courseRecord[studentId] || Array(effectiveLectureCount).fill(null))];
 
       const current = studentArr[lectureIdx];
       // 3-State Logic: null → true (Present) → false (Absent) → null (Unmarked)
@@ -209,7 +222,7 @@ const AdminAttendance: React.FC = () => {
     isDirty.current = true;
     setParticipation(prev => {
       const courseRecord = prev[courseId] || {};
-      const studentArr = [...(courseRecord[studentId] || Array(12).fill(null))];
+      const studentArr = [...(courseRecord[studentId] || Array(effectiveLectureCount).fill(null))];
 
       const current = studentArr[lectureIdx];
       // Logic: null -> true -> null (toggle participated)
@@ -234,10 +247,10 @@ const AdminAttendance: React.FC = () => {
       const targets = scope === 'all' ? enrolledStudents : enrolledStudents.filter(s => selectedStudents.has(s.id));
 
       targets.forEach(s => {
-        const studentArr = [...(courseRecord[s.id] || Array(12).fill(null))];
+        const studentArr = [...(courseRecord[s.id] || Array(effectiveLectureCount).fill(null))];
         const val = type === 'present';
         if (selectedLecture === 'all') {
-          for (let i = 0; i < 12; i++) studentArr[i] = val;
+          for (let i = 0; i < effectiveLectureCount; i++) studentArr[i] = val;
         } else {
           studentArr[(selectedLecture as number) - 1] = val;
         }
@@ -257,10 +270,10 @@ const AdminAttendance: React.FC = () => {
       const targets = scope === 'all' ? enrolledStudents : enrolledStudents.filter(s => selectedStudents.has(s.id));
 
       targets.forEach(s => {
-        const studentArr = [...(courseRecord[s.id] || Array(12).fill(null))];
+        const studentArr = [...(courseRecord[s.id] || Array(effectiveLectureCount).fill(null))];
         const val = type === 'participated' ? true : null;
         if (selectedLecture === 'all') {
-          for (let i = 0; i < 12; i++) studentArr[i] = val;
+          for (let i = 0; i < effectiveLectureCount; i++) studentArr[i] = val;
         } else {
           studentArr[(selectedLecture as number) - 1] = val;
         }
@@ -287,6 +300,7 @@ const AdminAttendance: React.FC = () => {
   };
 
   const handleSave = async () => {
+    if (isSaving) return;
     setIsSaving(true);
     isSyncing.current = true;
     try {
@@ -295,6 +309,7 @@ const AdminAttendance: React.FC = () => {
       await (storage as any).setAttendance(attendance, selectedCourseId);
       await (storage as any).setParticipation(participation, selectedCourseId);
       isDirty.current = false;
+      if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'save_attendance', targetType: 'course', targetId: selectedCourseId });
       setShowToast(true);
       setTimeout(() => setShowToast(false), 3000);
     } catch (err) {
@@ -340,7 +355,8 @@ const AdminAttendance: React.FC = () => {
     });
   };
 
-  const exportCourseToExcel = (course: Course) => {
+  const exportCourseToExcel = async (course: Course) => {
+    const XLSX = await import('xlsx');
     const data = getCourseDataForExcel(course);
     const semesterName = storage.getSemesters().find(s => s.id === activeSemId)?.name || 'MASTER';
 
@@ -355,11 +371,13 @@ const AdminAttendance: React.FC = () => {
     ], { origin: 'A1' });
 
     XLSX.utils.sheet_add_json(ws, data, { origin: 'A5' });
-    XLSX.utils.book_append_sheet(wb, ws, course.code.substring(0, 31));
-    XLSX.writeFile(wb, `${course.code}_${semesterName}_Attendance.xlsx`);
+    const sheetTitle = translate(course, 'title').replace(/[\\/?*\[\]:]/g, '').substring(0, 31) || 'Course';
+    XLSX.utils.book_append_sheet(wb, ws, sheetTitle);
+    XLSX.writeFile(wb, `${translate(course, 'title').replace(/[\\/?*\[\]:]/g, '_')}_${semesterName}_Attendance.xlsx`);
   };
 
-  const exportAllCoursesToExcel = () => {
+  const exportAllCoursesToExcel = async () => {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const semesterName = storage.getSemesters().find(s => s.id === activeSemId)?.name || 'MASTER';
     let addedSheets = 0;
@@ -375,7 +393,8 @@ const AdminAttendance: React.FC = () => {
           ['']
         ], { origin: 'A1' });
         XLSX.utils.sheet_add_json(ws, data, { origin: 'A5' });
-        XLSX.utils.book_append_sheet(wb, ws, course.code.substring(0, 31));
+        const sheetTitle = ((translate(course, 'title').replace(/[\\/?*\[\]:]/g, '').substring(0, 27) || 'Course') + '_' + (addedSheets + 1)).substring(0, 31);
+        XLSX.utils.book_append_sheet(wb, ws, sheetTitle);
         addedSheets++;
       }
     });
@@ -383,7 +402,7 @@ const AdminAttendance: React.FC = () => {
     if (addedSheets > 0) {
       XLSX.writeFile(wb, `attendance-all-courses-${semesterName}.xlsx`);
     } else {
-      alert(lang === 'AR' ? 'لا توجد بيانات لتصديرها' : 'No data available to export');
+      setShowErrorToast(true);
     }
   };
 
@@ -399,7 +418,7 @@ const AdminAttendance: React.FC = () => {
     );
 
     return studentsInCourse.map((s, idx) => {
-      const studentRecord = records[s.id] || Array(12).fill(null);
+      const studentRecord = records[s.id] || Array(effectiveLectureCount).fill(null);
 
       // Calculate Grade: 1 point per participation, max 10
       const participationCount = studentRecord.filter((r: boolean | null) => r === true).length;
@@ -423,7 +442,8 @@ const AdminAttendance: React.FC = () => {
     });
   };
 
-  const exportParticipationToExcel = (course: Course) => {
+  const exportParticipationToExcel = async (course: Course) => {
+    const XLSX = await import('xlsx');
     const data = getParticipationDataForExcel(course);
     const semesterName = storage.getSemesters().find(s => s.id === activeSemId)?.name || 'MASTER';
 
@@ -438,11 +458,13 @@ const AdminAttendance: React.FC = () => {
     ], { origin: 'A1' });
 
     XLSX.utils.sheet_add_json(ws, data, { origin: 'A5' });
-    XLSX.utils.book_append_sheet(wb, ws, course.code.substring(0, 31));
-    XLSX.writeFile(wb, `${course.code}_${semesterName}_Participation.xlsx`);
+    const sheetTitle = translate(course, 'title').replace(/[\\/?*\[\]:]/g, '').substring(0, 31) || 'Course';
+    XLSX.utils.book_append_sheet(wb, ws, sheetTitle);
+    XLSX.writeFile(wb, `${translate(course, 'title').replace(/[\\/?*\[\]:]/g, '_')}_${semesterName}_Participation.xlsx`);
   };
 
-  const exportAllParticipationToExcel = () => {
+  const exportAllParticipationToExcel = async () => {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const semesterName = storage.getSemesters().find(s => s.id === activeSemId)?.name || 'MASTER';
     let addedSheets = 0;
@@ -458,7 +480,8 @@ const AdminAttendance: React.FC = () => {
           ['']
         ], { origin: 'A1' });
         XLSX.utils.sheet_add_json(ws, data, { origin: 'A5' });
-        XLSX.utils.book_append_sheet(wb, ws, course.code.substring(0, 31));
+        const sheetTitle = ((translate(course, 'title').replace(/[\\/?*\[\]:]/g, '').substring(0, 27) || 'Course') + '_' + (addedSheets + 1)).substring(0, 31);
+        XLSX.utils.book_append_sheet(wb, ws, sheetTitle);
         addedSheets++;
       }
     });
@@ -466,7 +489,7 @@ const AdminAttendance: React.FC = () => {
     if (addedSheets > 0) {
       XLSX.writeFile(wb, `participation-all-courses-${semesterName}.xlsx`);
     } else {
-      alert(lang === 'AR' ? 'لا توجد بيانات لتصديرها' : 'No data available to export');
+      setShowErrorToast(true);
     }
   };
 
@@ -501,7 +524,7 @@ const AdminAttendance: React.FC = () => {
             {isSaving && (
               <span className="flex items-center gap-1.5 px-2 py-0.5 bg-blue-50 text-blue-600 text-[10px] font-black rounded-full animate-pulse border border-blue-100">
                 <span className="w-1.5 h-1.5 bg-blue-600 rounded-full animate-bounce" />
-                {lang === 'AR' ? 'جاري الحفظ تلقائياً...' : 'Auto-saving...'}
+                {lang === 'AR' ? 'جاري الحفظ...' : 'Saving...'}
               </span>
             )}
           </div>
@@ -555,7 +578,7 @@ const AdminAttendance: React.FC = () => {
               onChange={e => setSelectedCourseId(e.target.value)}
             >
               <option value="">— {lang === 'AR' ? 'اختر المادة' : 'Select Subject'} —</option>
-              {visibleCourses.map(c => <option key={c.id} value={c.id}>{c.code} - {translate(c, 'title')}</option>)}
+              {visibleCourses.map(c => <option key={c.id} value={c.id}>{translate(c, 'title')}</option>)}
             </select>
           </div>
 
@@ -706,7 +729,7 @@ const AdminAttendance: React.FC = () => {
                 </button>
               </div>
             )}
-            <button onClick={handleSave} className="px-6 py-3 bg-gray-900 text-white rounded-xl font-black text-[10px] uppercase tracking-widest shadow-xl flex items-center gap-2">
+            <button onClick={handleSave} disabled={isSaving} className="px-6 py-3 bg-gray-900 text-white rounded-xl font-black text-[10px] uppercase tracking-widest shadow-xl flex items-center gap-2 disabled:opacity-50">
               <Save size={16} /> {lang === 'AR' ? 'حفظ التغييرات' : 'Save Changes'}
             </button>
           </div>
@@ -787,7 +810,7 @@ const AdminAttendance: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-gray-50">
                   {enrolledStudents.map(student => {
-                    const record = (attendance[selectedCourseId]?.[student.id]) || Array(12).fill(null);
+                    const record = (attendance[selectedCourseId]?.[student.id]) || Array(effectiveLectureCount).fill(null);
                     const isRowSelected = selectedStudents.has(student.id);
                     return (
                       <tr key={student.id} className={`${isRowSelected ? 'bg-blue-50/20' : ''} hover:bg-gray-50/50 transition-colors`}>
@@ -807,7 +830,7 @@ const AdminAttendance: React.FC = () => {
                         <td className={`px-6 py-4 text-xs font-mono font-bold ${isRowSelected ? 'bg-blue-50/20' : 'bg-white'}`} style={{ color: 'var(--text-secondary)' }}>{student.universityId}</td>
                         <td className={`px-6 py-4 font-bold text-sm whitespace-nowrap sticky ${lang === 'AR' ? 'right-0 border-l' : 'left-0 border-r'} border-gray-50 z-10 ${isRowSelected ? 'bg-blue-50/20' : 'bg-white'}`} style={{ color: 'var(--text-primary)' }}>{student.fullName}</td>
                         {lectures.map((_, i) => {
-                          const participationRecord = (participation[selectedCourseId]?.[student.id]) || Array(12).fill(null);
+                          const participationRecord = (participation[selectedCourseId]?.[student.id]) || Array(effectiveLectureCount).fill(null);
                           return (
                             <td key={i} className={`px-2 py-4 text-center ${selectedLecture === (i + 1) ? 'bg-blue-50/10' : ''}`}>
                               <div className="flex items-center justify-center gap-1">
@@ -857,15 +880,14 @@ const AdminAttendance: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-gray-50">
                 {studentCourses.map(course => {
-                  const record = (attendance[course.id]?.[targetStudentId]) || Array(12).fill(null);
+                  const record = (attendance[course.id]?.[targetStudentId]) || Array(effectiveLectureCount).fill(null);
                   return (
                     <tr key={course.id} className="hover:bg-gray-50/50 transition-colors">
                       <td className="px-6 py-4 font-bold text-sm" style={{ color: 'var(--text-primary)' }}>
                         {translate(course, 'title')}
-                        <p className="text-[9px] text-gray-400 font-mono mt-1">{course.code}</p>
                       </td>
                       {lectures.map((_, i) => {
-                        const participationRecord = (participation[course.id]?.[targetStudentId]) || Array(12).fill(null);
+                        const participationRecord = (participation[course.id]?.[targetStudentId]) || Array(effectiveLectureCount).fill(null);
                         return (
                           <td key={i} className="px-2 py-4 text-center">
                             <div className="flex items-center justify-center gap-1">
@@ -921,10 +943,10 @@ const AdminAttendance: React.FC = () => {
                   {confirmModal.category === 'participation'
                     ? (lang === 'AR'
                       ? `أنت على وشك رصد (${confirmModal.type === 'participated' ? 'مشاركة' : 'إلغاء مشاركة'}) لـ (${confirmModal.scope === 'all' ? 'جميع الطلاب' : selectedStudents.size + ' طلاب مختارين'}) في (${selectedLecture === 'all' ? 'جميع المحاضرات' : 'المحاضرة م' + selectedLecture}). هل تريد الاستمرار؟`
-                      : `Set ${confirmModal.type} for ${confirmModal.scope === 'all' ? 'ALL students' : selectedStudents.size + ' selected students'} in ${selectedLecture === 'all' ? 'ALL lectures' : 'Lecture م' + selectedLecture}?`)
+                      : `Set ${confirmModal.type} for ${confirmModal.scope === 'all' ? 'ALL students' : selectedStudents.size + ' selected students'} in ${selectedLecture === 'all' ? 'ALL lectures' : 'Lecture #' + selectedLecture}?`)
                     : (lang === 'AR'
                       ? `أنت على وشك رصد (${confirmModal.type === 'present' ? 'حضور' : 'غياب'}) لـ (${confirmModal.scope === 'all' ? 'جميع الطلاب' : selectedStudents.size + ' طلاب مختارين'}) في (${selectedLecture === 'all' ? 'جميع المحاضرات' : 'المحاضرة م' + selectedLecture}). هل تريد الاستمرار؟`
-                      : `Set ${confirmModal.type} for ${confirmModal.scope === 'all' ? 'ALL students' : selectedStudents.size + ' selected students'} in ${selectedLecture === 'all' ? 'ALL lectures' : 'Lecture م' + selectedLecture}?`)
+                      : `Set ${confirmModal.type} for ${confirmModal.scope === 'all' ? 'ALL students' : selectedStudents.size + ' selected students'} in ${selectedLecture === 'all' ? 'ALL lectures' : 'Lecture #' + selectedLecture}?`)
                   }
                 </p>
               </div>

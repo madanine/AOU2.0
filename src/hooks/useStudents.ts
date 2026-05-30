@@ -1,67 +1,86 @@
-import { useQuery } from '@tanstack/react-query';
+import { useState, useEffect } from 'react';
 import { supabaseService } from '@/lib/supabaseService';
 import { storage } from '@/lib/storage';
 
 /**
- * Hook: جلب قائمة المستخدمين (الطلاب) مع caching ذكي.
- * البيانات تبقى في الذاكرة 5 دقائق — لا طلبات متكررة عند التنقل.
+ * ملاحظة: تم حذف react-query من المشروع لأنه لم يكن مستخدماً فعلياً.
+ * هذه الـ hooks محفوظة لـ backward compatibility فقط — تعتمد على storage الذي
+ * يحتوي على in-memory cache + Promise deduplication + Realtime sync.
+ *
+ * الصفحات تقرأ مباشرة من storage عادةً — هذه الـ hooks اختيارية.
  */
-export function useUsers() {
-  return useQuery({
-    queryKey: ['users'],
-    queryFn: async () => {
-      const cached = storage.getUsers();
-      if (cached.length > 0) return cached;
-      return supabaseService.getUsers();
-    },
-    staleTime: 5 * 60 * 1000,
-  });
+
+interface QueryState<T> {
+  data: T | undefined;
+  isLoading: boolean;
+  error: Error | null;
 }
 
-/**
- * Hook: جلب المقررات الدراسية مع caching.
- */
+function useAsyncQuery<T>(
+  cacheReader: () => T | undefined,
+  fetcher: () => Promise<T>,
+  deps: any[]
+): QueryState<T> {
+  const [state, setState] = useState<QueryState<T>>(() => ({
+    data: cacheReader(),
+    isLoading: false,
+    error: null,
+  }));
+
+  useEffect(() => {
+    let cancelled = false;
+    setState(s => ({ ...s, isLoading: true }));
+    fetcher()
+      .then(data => {
+        if (!cancelled) setState({ data, isLoading: false, error: null });
+      })
+      .catch(error => {
+        if (!cancelled) setState(s => ({ ...s, isLoading: false, error }));
+      });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps);
+
+  return state;
+}
+
+export function useUsers(requestingUniversityId?: string) {
+  return useAsyncQuery(
+    () => storage.getUsers(),
+    () => supabaseService.getUsers(requestingUniversityId),
+    [requestingUniversityId]
+  );
+}
+
 export function useCourses() {
-  return useQuery({
-    queryKey: ['courses'],
-    queryFn: async () => {
+  return useAsyncQuery(
+    () => {
       const cached = storage.getCourses();
-      if (cached.length > 0) return cached;
-      return supabaseService.getCourses();
+      return cached.length > 0 ? cached : undefined;
     },
-    staleTime: 5 * 60 * 1000,
-  });
+    () => supabaseService.getCourses(),
+    []
+  );
 }
 
-/**
- * Hook: جلب التسجيلات مع caching.
- */
 export function useEnrollments(studentId?: string) {
-  return useQuery({
-    queryKey: ['enrollments', studentId],
-    queryFn: async () => {
-      if (!studentId) {
-        const cached = storage.getEnrollments();
-        if (cached.length > 0) return cached;
-        return supabaseService.getEnrollments();
-      }
-      return supabaseService.getEnrollments(studentId);
+  return useAsyncQuery(
+    () => {
+      const cached = storage.getEnrollments();
+      return cached.length > 0 ? cached : undefined;
     },
-    staleTime: 5 * 60 * 1000,
-  });
+    () => supabaseService.getEnrollments(studentId),
+    [studentId]
+  );
 }
 
-/**
- * Hook: جلب الفصول الدراسية مع caching.
- */
 export function useSemesters() {
-  return useQuery({
-    queryKey: ['semesters'],
-    queryFn: async () => {
+  return useAsyncQuery(
+    () => {
       const cached = storage.getSemesters();
-      if (cached.length > 0) return cached;
-      return supabaseService.getSemesters();
+      return cached.length > 0 ? cached : undefined;
     },
-    staleTime: 10 * 60 * 1000, // الفصول لا تتغير كثيراً
-  });
+    () => supabaseService.getSemesters(),
+    []
+  );
 }

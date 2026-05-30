@@ -14,7 +14,6 @@ import React from 'react';
 
 export interface TimetableRow {
     day: string;
-    code: string;
     subject: string;
     time: string;
     notes: string;
@@ -176,9 +175,6 @@ const TimetableExportView: React.FC<Props> = ({
                                 paddingLeft: '16px',
                                 paddingRight: '16px',
                             }}>
-                                <div style={{ fontSize: '10px', fontWeight: 800, color: GOLD, letterSpacing: '.1em', textTransform: 'uppercase', marginBottom: '3px', fontFamily: FONT }}>
-                                    {row.code}
-                                </div>
                                 <div style={{ fontSize: '14px', fontWeight: 900, color: '#111', lineHeight: 1.3, fontFamily: FONT }}>
                                     {row.subject}
                                 </div>

@@ -323,7 +323,7 @@ const StudentIDCard: React.FC = () => {
                                         {uploading ? (
                                             <Loader2 size={16} style={{ color: GOLD_A }} className="animate-spin" />
                                         ) : avatar ? (
-                                            <img src={avatar} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                                            <img src={avatar} alt="" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
                                         ) : (
                                             <svg viewBox="0 0 40 52" style={{ width: '60%', opacity: 0.2 }} fill={GOLD_A}>
                                                 <circle cx="20" cy="15" r="9" />

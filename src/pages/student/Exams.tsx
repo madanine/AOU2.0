@@ -90,9 +90,12 @@ const StudentExams: React.FC = () => {
         return 'active';
     };
 
+    const [isOpeningExam, setIsOpeningExam] = useState(false);
+
     // Open exam to take it
     const openExam = async (exam: Exam) => {
-        if (!user) return;
+        if (!user || isOpeningExam) return;
+        setIsOpeningExam(true);
         setError('');
         try {
             const exc = await supabaseService.getExamExceptions(exam.id);
@@ -114,7 +117,7 @@ const StudentExams: React.FC = () => {
             // Create attempt if none
             if (!att) att = await supabaseService.createExamAttempt(exam.id, user.id);
 
-            const qs = await supabaseService.getExamQuestions(exam.id);
+            const qs = await supabaseService.getExamQuestionsForStudent(exam.id);
             // Load existing answers from DB
             const existingAns = await supabaseService.getExamAnswers(att.id);
             const draft: Record<string, any> = {};
@@ -144,7 +147,7 @@ const StudentExams: React.FC = () => {
             setQuestions(qs);
             setAttempt(att);
             setDraftAnswers(draft);
-        } catch (e: any) { setError(e.message); }
+        } catch (e: any) { setError(e.message); } finally { setIsOpeningExam(false); }
     };
 
     // Save answer as student types/selects (auto-save)
@@ -294,7 +297,9 @@ const StudentExams: React.FC = () => {
                 clearInterval(interval);
                 setTimeLeft('0:00');
                 if (!submitting) {
-                    submitExam();
+                    // Jitter: 0-8s عشوائي يمنع 100 طالب يُسلّمون في نفس الثانية
+                    const jitter = Math.random() * 8000;
+                    setTimeout(() => { submitExam(); }, jitter);
                 }
                 return;
             }
@@ -339,22 +344,31 @@ const StudentExams: React.FC = () => {
         return () => clearInterval(interval);
     }, [draftAnswers, attempt, activeExam, questions]);
 
-    // View results
+    // View results — RPC آمن (يفحص is_results_released + is_submitted على السيرفر)
     const viewResults = async (exam: Exam) => {
         if (!user) return;
         try {
-            const att = await supabaseService.getStudentAttempt(exam.id, user.id);
-            if (!att) return;
-            const [qs, ans] = await Promise.all([
-                supabaseService.getExamQuestions(exam.id),
-                supabaseService.getExamAnswers(att.id)
-            ]);
+            const { attempt: att, questions: qs, answers: ans } =
+                await supabaseService.getExamResultsForStudent(exam.id);
+            if (!att) {
+                setError(isAR ? 'لم يُعثر على محاولة لهذا الامتحان' : 'No attempt found for this exam');
+                return;
+            }
             setActiveExam(exam);
             setQuestions(qs);
             setAttempt(att);
             setResultAnswers(ans);
             setViewingResults(true);
-        } catch (e: any) { setError(e.message); }
+        } catch (e: any) {
+            const msg = e?.message || '';
+            if (msg.includes('results not released')) {
+                setError(isAR ? 'لم يتم إعلان النتائج بعد' : 'Results not released yet');
+            } else if (msg.includes('attempt not found') || msg.includes('attempt not submitted')) {
+                setError(isAR ? 'لا توجد محاولة مكتملة لعرض نتائجها' : 'No completed attempt to view');
+            } else {
+                setError(msg);
+            }
+        }
     };
 
     const card = "bg-card rounded-2xl shadow-sm border border-border p-6";
@@ -418,9 +432,9 @@ const StudentExams: React.FC = () => {
                                 {(q.type === 'mcq' || q.type === 'true_false') && (
                                     <div className="space-y-2 ml-11">
                                         {q.options?.map(o => (
-                                            <label key={o.id} className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-all ${draftAnswers[q.id] === o.id ? 'border-primary bg-primary/10' : 'border-border hover:bg-surface'}`}>
-                                                <input type="radio" name={`q-${q.id}`} checked={draftAnswers[q.id] === o.id} onChange={() => updateAnswer(q.id, o.id)} className="accent-primary" />
-                                                <span className="text-sm">{o.optionText}</span>
+                                            <label key={o.id} className={`flex items-center gap-3 p-4 rounded-xl border cursor-pointer transition-all active:scale-[0.98] ${draftAnswers[q.id] === o.id ? 'border-primary bg-primary/10' : 'border-border hover:bg-surface'}`} style={{ minHeight: 52 }}>
+                                                <input type="radio" name={`q-${q.id}`} checked={draftAnswers[q.id] === o.id} onChange={() => updateAnswer(q.id, o.id)} className="accent-primary w-5 h-5 shrink-0" />
+                                                <span className="text-sm font-medium">{o.optionText}</span>
                                             </label>
                                         ))}
                                     </div>
@@ -514,9 +528,14 @@ const StudentExams: React.FC = () => {
                         ))}
                     </div>
 
-                    <div className="mt-6 flex justify-center">
-                        <button className="px-8 py-3 rounded-xl bg-emerald-600 text-white font-bold text-base hover:bg-emerald-700 transition-all flex items-center gap-2" onClick={handleSubmitClick} disabled={submitting}>
-                            {submitting ? <Loader2 className="animate-spin" size={18} /> : <Send size={18} />}
+                    <div className="mt-6 flex justify-center px-2">
+                        <button
+                            className="w-full md:w-auto px-10 py-4 rounded-2xl bg-emerald-600 text-white font-black text-base hover:bg-emerald-700 active:scale-95 transition-all flex items-center justify-center gap-3 shadow-lg disabled:opacity-60"
+                            onClick={handleSubmitClick}
+                            disabled={submitting}
+                            style={{ minHeight: 56 }}
+                        >
+                            {submitting ? <Loader2 className="animate-spin" size={22} /> : <Send size={22} />}
                             {submitting ? (isAR ? 'جاري التسليم...' : 'Submitting...') : (isAR ? 'تسليم الامتحان' : 'Submit Exam')}
                         </button>
                     </div>
@@ -611,7 +630,7 @@ const StudentExams: React.FC = () => {
                         {questions.map((q, i) => {
                             const ans = resultAnswers.find(a => a.questionId === q.id);
                             return (
-                                <div key={q.id} className={`border rounded-xl p-4 ${ans?.isCorrect ? 'border-green-300 bg-green-50/50' : ans?.isCorrect === false ? 'border-red-500/30 bg-red-500/10/50' : 'border-border'}`}>
+                                <div key={q.id} className={`border rounded-xl p-4 ${ans?.isCorrect ? 'border-green-300 bg-green-50/50' : ans?.isCorrect === false ? 'border-red-500/30 bg-red-500/10' : 'border-border'}`}>
                                     <div className="flex items-start gap-3 mb-2">
                                         <span className={`rounded-full w-7 h-7 flex items-center justify-center text-xs font-bold shrink-0 text-white ${ans?.isCorrect ? 'bg-green-600' : ans?.isCorrect === false ? 'bg-red-600' : 'bg-gray-400'}`}>{i + 1}</span>
                                         <div className="flex-1">
@@ -685,7 +704,7 @@ const StudentExams: React.FC = () => {
                                         </div>
                                     </div>
                                     <div className="flex gap-2">
-                                        {status === 'active' && <button className={btnPrimary} onClick={() => openExam(exam)}><FileText size={16} />{isAR ? 'ابدأ الامتحان' : 'Start Exam'}</button>}
+                                        {status === 'active' && <button className={btnPrimary} disabled={isOpeningExam} onClick={() => openExam(exam)}><FileText size={16} />{isAR ? 'ابدأ الامتحان' : 'Start Exam'}</button>}
                                         {exam.isResultsReleased ? (
                                             <button className={btnGray} onClick={() => viewResults(exam)}><CheckCircle size={16} />{isAR ? 'عرض النتائج' : 'View Results'}</button>
                                         ) : status === 'ended' ? (

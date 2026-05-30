@@ -15,7 +15,7 @@ export interface User {
   nationality?: string;
   dateOfBirth?: string;
   passportNumber?: string;
-  gender?: 'male' | 'female';
+  gender?: 'male' | 'female' | '';
   createdAt: string;
   assignedCourses?: string[];
   supervisorPermissions?: {
@@ -35,12 +35,26 @@ export interface User {
     assignments?: boolean;
     grading?: boolean;
     exams?: boolean;
-    manageAdmins?: boolean;
+    transcripts?: boolean;
+    // ✅ طلبات الطلاب واعتراضات الدرجات
+    requests?: boolean;
+    appeals?: boolean;
+    // ✅ التقويم الأكاديمي
+    calendar?: boolean;
+    // ✅ الإشعارات
+    notifications?: boolean;
+    // ✅ AOU 2.0: صلاحيات إدارة المسؤولين — مفصولة
+    createAdmin?: boolean;
+    deleteAdmin?: boolean;
+    manageAdmins?: boolean;  // legacy — يُقبل كـ fallback للحسابات القديمة فقط
+    // ✅ AOU 2.0: السماح بتغيير كلمات مرور الطلاب (Reset دون رؤية القديم)
+    passwords?: boolean;
   };
   fullAccess?: boolean;
   isDisabled?: boolean;
   canAccessRegistry?: boolean;  // New: University ID Registry permission
   avatarUrl?: string;           // Profile photo URL (Supabase Storage)
+  sessionsRevokedAt?: string | null; // ✅ يُخرج كل أجهزة المستخدم إن كان login قبل هذا الوقت
 }
 
 // University ID Registry
@@ -93,12 +107,30 @@ export interface SiteSettings {
 
 export type Language = 'AR' | 'EN';
 
+// ✅ AOU 2.0: نظام الدرجات المرن
+export interface GradingScheme {
+  attendance: number;      // درجة الحضور (خصم 2 لكل غياب)
+  participation: number;   // درجة المشاركة
+  assignments: number;     // درجة التكاليف (تُحسب من معدل الواجبات)
+  final: number;           // درجة الاختبار النهائي
+}
+
+export const DEFAULT_GRADING_SCHEME: GradingScheme = {
+  attendance: 20,
+  participation: 5,
+  assignments: 25,
+  final: 50,
+};
+
+export const DEFAULT_LECTURE_COUNT = 12;
+export const DEFAULT_TOTAL_GRADE = 100;
+// ✅ الحد الأقصى الافتراضي لعدد المواد لكل فصل (يُستخدم عندما لا يحدّد الأدمن قيمة)
+export const DEFAULT_MAX_COURSES = 6;
+
 export interface Course {
   id: string;
-  code: string;
   title: string;
   title_ar: string;
-  credits: number;
   description?: string;
   description_ar?: string;
   doctor: string;
@@ -111,6 +143,36 @@ export interface Course {
   whatsappLink?: string;
   telegramLink?: string;
   notes?: string;
+  // ✅ AOU 2.0: overrides (NULL/undefined = inherit from semester)
+  lectureCount?: number;
+  gradingScheme?: GradingScheme;
+  // ✅ ربط المادة بالتخصصات
+  //    isShared=true  → متاحة لجميع التخصصات (مادة مشتركة)
+  //    isShared=false → متاحة فقط للتخصصات في availableMajors (مفاتيح من majorList)
+  isShared?: boolean;
+  availableMajors?: string[];
+  // ✅ سعة المقاعد (undefined/null = بلا حد)
+  capacity?: number | null;
+}
+
+// ✅ قائمة الانتظار
+export interface WaitlistEntry {
+  id: string;
+  studentId: string;
+  courseId: string;
+  semesterId?: string | null;
+  status: 'waiting' | 'accepted' | 'removed';
+  createdAt: string;
+  studentName?: string;
+  studentUniversityId?: string;
+}
+
+// معلومات المقاعد لكل مادة (من RPC)
+export interface CourseSeatInfo {
+  courseId: string;
+  capacity: number | null;
+  enrolled: number;
+  waiting: number;
 }
 
 export interface Enrollment {
@@ -121,10 +183,124 @@ export interface Enrollment {
   semesterId?: string;
 }
 
+// ✅ نظام التذاكر الموحّد (الطلبات + الاعتراضات)
+export type TicketKind = 'request' | 'appeal' | 'message';
+// تصنيفات الرسائل الداخلية
+export type MessageCategory = 'registration' | 'grades' | 'technical' | 'general';
+export type TicketStatus = 'new' | 'in_review' | 'needs_info' | 'accepted' | 'rejected';
+// أنواع الطلبات الفرعية
+export type RequestSubtype = 'profile_edit' | 'registration_issue' | 'reopen_assignment' | 'extend_exam';
+// أنواع الاعتراضات الفرعية
+export type AppealSubtype = 'assignment' | 'exam';
+
+export interface Ticket {
+  id: string;
+  studentId: string;
+  kind: TicketKind;
+  subtype: RequestSubtype | AppealSubtype | string;
+  targetId?: string | null;       // معرّف الواجب/الاختبار/المادة المرتبط
+  courseId?: string | null;
+  title: string;
+  body: string;
+  meta?: Record<string, any> | null;
+  status: TicketStatus;
+  adminResponse?: string | null;
+  attachmentUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt?: string | null;
+  // اسم الطالب ورقمه (يُجلب للأدمن عند العرض)
+  studentName?: string;
+  studentUniversityId?: string;
+}
+
+export interface TicketMessage {
+  id: string;
+  ticketId: string;
+  senderId: string;
+  senderRole: 'student' | 'admin';
+  body: string;
+  createdAt: string;
+}
+
+// ✅ الإشعارات
+export type NotificationAudience = 'all' | 'course' | 'user' | 'supervisors' | 'admins';
+export interface AppNotification {
+  id: string;
+  title: string;
+  body: string;
+  audienceType: NotificationAudience;
+  audienceId?: string | null;
+  link?: string | null;
+  createdAt: string;
+  read?: boolean;
+}
+export interface NotificationTemplate {
+  id: string;
+  name: string;
+  title: string;
+  body: string;
+  type?: string | null;
+  createdAt: string;
+}
+
+// ✅ التقويم الأكاديمي
+export type CalendarEventType = 'registration' | 'exam' | 'general';
+export type CalendarAudience = 'all' | 'course' | 'admins';
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  type: CalendarEventType;
+  eventDate: string;
+  description?: string | null;
+  pdfUrl?: string | null;
+  audience: CalendarAudience;
+  courseId?: string | null;
+  createdAt: string;
+}
+
 export interface Semester {
   id: string;
   name: string;
   createdAt: string;
+  // ✅ AOU 2.0: إعدادات الفصل
+  lectureCount: number;          // عدد المحاضرات (12 عادي، 6 صيفي)
+  totalGrade: number;            // الدرجة الكلية (100 default)
+  gradingScheme: GradingScheme;  // توزيع الدرجات
+  maxCourses?: number;           // أقصى عدد مواد للطالب (undefined = الافتراضي DEFAULT_MAX_COURSES)
+  isArchived?: boolean;          // الفصل المؤرشف = قراءة فقط
+}
+
+// تقرير فحص ما قبل نشر النتائج
+export interface PrepublishReport {
+  enrolled: number;
+  ungraded_submissions: number;
+  exams_unreleased: number;
+  missing_final_grades: number;
+  ready: boolean;
+}
+
+// ✅ AOU 2.0: الدرجة النهائية المُدخلة من الأدمن
+export interface CourseFinalGrade {
+  id: string;
+  courseId: string;
+  studentId: string;
+  semesterId?: string;
+  finalGrade: number;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ✅ AOU 2.0: تفاصيل الدرجة المحسوبة من السيرفر
+export interface ComputedGrade {
+  attendance: { earned: number; max: number; absences: number };
+  participation: { earned: number; max: number; count: number; lectures: number };
+  assignments: { earned: number; max: number; raw_earned: number; raw_total: number };
+  final: { earned: number; max: number };
+  total: { earned: number; max: number };
+  scheme: GradingScheme;
+  lecture_count: number;
 }
 
 export type AssignmentType = 'file' | 'mcq' | 'essay' | 'mixed';
@@ -283,7 +459,6 @@ export interface TranscriptCourse {
   transcriptId: string;
   courseId: string;
   courseNameSnapshot: string;
-  courseCodeSnapshot?: string;
   attendanceScore: number;
   participationScore: number;
   assignmentsScore: number;

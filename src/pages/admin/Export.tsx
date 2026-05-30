@@ -3,7 +3,7 @@ import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { supabaseService } from '@/lib/supabaseService';
 import { FileSpreadsheet, Download, Info, RefreshCw, BookOpen } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import type * as XLSXType from 'xlsx';
 import SemesterControls from '@/components/admin/SemesterControls';
 import { getCountryName } from '@/lib/countries';
 
@@ -27,6 +27,7 @@ const AdminExport: React.FC = () => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingGrades, setIsExportingGrades] = useState(false);
+  const [exportError, setExportError] = useState<string>('');
 
   const enrollments = allEnrollments.filter(
     e => !settings.activeSemesterId || e.semesterId === settings.activeSemesterId
@@ -44,7 +45,8 @@ const AdminExport: React.FC = () => {
   const exportToExcel = async () => {
     setIsExporting(true);
     try {
-      const students = await supabaseService.getUsers();
+      const XLSX = await import('xlsx');
+      const students = await supabaseService.getUsers(user?.universityId);
       await storage.syncFromSupabase();
       const courses = storage.getCourses();
 
@@ -52,14 +54,16 @@ const AdminExport: React.FC = () => {
         .filter(e => students.some(stu => stu.id === e.studentId || stu.universityId === e.studentId))
         .map(e => {
           const s = students.find(stu => stu.id === e.studentId || stu.universityId === e.studentId);
-          const c = courses.find(cou => cou.id === e.courseId || cou.code === e.courseId);
+          const c = courses.find(cou => cou.id === e.courseId);
 
           const baseData: any = {
             [t.universityId]: s?.universityId || e.studentId,
             [t.fullName]: s?.fullName || (lang === 'AR' ? 'طالب غير مسجل' : 'Unknown Student'),
           };
 
-          if (isMasterAdmin) baseData[t.password] = s?.password || '—';
+          // ✅ بعد migration 11: profiles.password محذوف. passwords تأتي من profile_passwords
+          //    عبر RPC get_passwords_map — getUsers تجمعها تلقائياً للـ aouadmin.
+          if (isMasterAdmin) baseData[t.password] = (s as any)?.password || '—';
 
           return {
             ...baseData,
@@ -70,11 +74,14 @@ const AdminExport: React.FC = () => {
             [t.passportNumber]: s?.passportNumber || '—',
             [(t as any).gender]: s?.gender ? ((t as any)[s.gender] || s.gender) : '—',
             [t.major]: s?.major ? (t.majorList[s.major] || s.major) : '—',
-            [t.courseCode]: c?.code || e.courseId,
             [t.courseTitle]: lang === 'AR' ? (c?.title_ar || c?.title) : (c?.title || c?.title_ar),
             'التاريخ': new Date(e.enrolledAt).toLocaleString(lang === 'AR' ? 'ar-SA' : 'en-US'),
           };
         });
+
+      // ✅ AOU 2.0: ترتيب أبجدي حسب اسم الطالب في الـ Excel
+      const collator = new Intl.Collator('ar', { numeric: true, sensitivity: 'base' });
+      data.sort((a: any, b: any) => collator.compare(a[t.fullName] || '', b[t.fullName] || ''));
 
       const worksheet = XLSX.utils.json_to_sheet(data);
       const workbook = XLSX.utils.book_new();
@@ -90,7 +97,7 @@ const AdminExport: React.FC = () => {
       XLSX.writeFile(workbook, `AOU_${semesterName}_Enrollments_${new Date().toISOString().split('T')[0]}.xlsx`);
     } catch (err) {
       console.error('Export failed:', err);
-      alert(lang === 'AR' ? 'فشل جلب بيانات الطلاب للتصدير' : 'Failed to fetch student data for export');
+      setExportError(lang === 'AR' ? 'فشل جلب بيانات الطلاب للتصدير' : 'Failed to fetch student data for export');
     } finally {
       setIsExporting(false);
     }
@@ -104,9 +111,10 @@ const AdminExport: React.FC = () => {
       // لا نعتمد على الكاش المحلي لأن:
       // 1. الحضور/المشاركة يُجلبان في Phase 2 غير المتزامنة (fire-and-forget)
       // 2. التكاليف لا تُحفظ محلياً للأدمن أبداً (getSubmissions ترجع [] للأدمن)
-      const [students, attRows, partRows, allSubmissions, courses, semesters, assignments] =
+      const [XLSX, students, attRows, partRows, allSubmissions, courses, semesters, assignments] =
         await Promise.all([
-          supabaseService.getUsers(),
+          import('xlsx'),
+          supabaseService.getUsers(user?.universityId),
           supabaseService.getAttendance(),       // كل الحضور من Supabase مباشرة
           supabaseService.getParticipation(),    // كل المشاركة من Supabase مباشرة
           supabaseService.getSubmissions(undefined, undefined, true), // كل التكاليف بدون ملفات
@@ -115,12 +123,19 @@ const AdminExport: React.FC = () => {
           (async () => storage.getAssignments())(),
         ]);
 
+      // ✅ AOU 2.0: max lectureCount عبر كل الفصول (لتغطية الفصول المختلفة)
+      const maxLectures = Math.max(
+        12,
+        ...semesters.map(s => s.lectureCount ?? 12),
+        ...courses.map(c => c.lectureCount ?? 0)
+      );
+
       // تحويل صفوف الحضور إلى Map { courseId: { studentId: bool[] } }
       const attendance: Record<string, Record<string, (boolean | null)[]>> = {};
       attRows.forEach(r => {
         if (!attendance[r.courseId]) attendance[r.courseId] = {};
-        if (!attendance[r.courseId][r.studentId]) attendance[r.courseId][r.studentId] = Array(12).fill(null);
-        if (r.lectureIndex >= 0 && r.lectureIndex < 12) {
+        if (!attendance[r.courseId][r.studentId]) attendance[r.courseId][r.studentId] = Array(maxLectures).fill(null);
+        if (r.lectureIndex >= 0 && r.lectureIndex < maxLectures) {
           attendance[r.courseId][r.studentId][r.lectureIndex] = r.status;
         }
       });
@@ -129,8 +144,8 @@ const AdminExport: React.FC = () => {
       const participation: Record<string, Record<string, (boolean | null)[]>> = {};
       partRows.forEach(r => {
         if (!participation[r.courseId]) participation[r.courseId] = {};
-        if (!participation[r.courseId][r.studentId]) participation[r.courseId][r.studentId] = Array(12).fill(null);
-        if (r.lectureIndex >= 0 && r.lectureIndex < 12) {
+        if (!participation[r.courseId][r.studentId]) participation[r.courseId][r.studentId] = Array(maxLectures).fill(null);
+        if (r.lectureIndex >= 0 && r.lectureIndex < maxLectures) {
           participation[r.courseId][r.studentId][r.lectureIndex] = r.status;
         }
       });
@@ -174,7 +189,7 @@ const AdminExport: React.FC = () => {
 
       // ── Build one sheet per course ──────────────────────────
       for (const [courseId, courseEnrollments] of Object.entries(byCourse)) {
-        const course = courses.find(c => c.id === courseId || c.code === courseId);
+        const course = courses.find(c => c.id === courseId);
         if (!course) continue;
 
         const courseTitle = lang === 'AR'
@@ -190,13 +205,13 @@ const AdminExport: React.FC = () => {
                (!settings.activeSemesterId || a.semesterId === settings.activeSemesterId)
         );
 
-        const ws: XLSX.WorkSheet = {};
+        const ws: XLSXType.WorkSheet = {};
 
         // Helper to write a cell
         const writeCell = (
           col: number, row: number,
           value: string | number | null,
-          style: XLSX.CellObject['s']
+          style: XLSXType.CellObject['s']
         ) => {
           const addr = XLSX.utils.encode_cell({ c: col - 1, r: row - 1 });
           ws[addr] = { v: value ?? '', t: typeof value === 'number' ? 'n' : 's', s: style };
@@ -285,9 +300,9 @@ const AdminExport: React.FC = () => {
             return '';
           });
 
-          // درجة الحضور: عدد الحضور × 20 ÷ 12
-          const presentCount    = lectureStatuses.filter(s => s === 'ح').length;
-          const attendanceGrade = parseFloat((presentCount * 20 / 12).toFixed(2));
+          // درجة الحضور: نظام العقوبة — 20 - (عدد الغياب × 2)، بحد أدنى 0
+          const absentCount     = lectureStatuses.filter(s => s === 'غ').length;
+          const attendanceGrade = Math.max(0, 20 - (absentCount * 2));
 
           // درجة التكاليف: مجموع درجات submissions للطالب لهذه المادة
           const assignmentGrade = courseAssignments.reduce((sum, asgn) => {
@@ -375,7 +390,7 @@ const AdminExport: React.FC = () => {
 
         // Generate unique and safe sheet name (max 31 chars)
         // prioritize course title as requested
-        let baseName = (courseTitle || course.code || 'Course')
+        let baseName = (courseTitle || 'Course')
           .replace(/[\\/?*\[\]]/g, '') // Remove invalid Excel characters
           .trim();
         
@@ -383,8 +398,8 @@ const AdminExport: React.FC = () => {
         let counter = 1;
 
         while (usedSheetNames.has(finalName)) {
-          // If collision, append course code or a counter
-          const suffix = ` (${course.code || counter})`;
+          // If collision, append a counter
+          const suffix = ` (${counter})`;
           finalName = (baseName.slice(0, 31 - suffix.length) + suffix).slice(0, 31);
           counter++;
         }
@@ -394,7 +409,7 @@ const AdminExport: React.FC = () => {
       }
 
       if (workbook.SheetNames.length === 0) {
-        alert(lang === 'AR' ? 'لا توجد مواد مسجلة للتصدير' : 'No enrolled courses to export');
+        setExportError(lang === 'AR' ? 'لا توجد مواد مسجلة للتصدير' : 'No enrolled courses to export');
         return;
       }
 
@@ -407,7 +422,7 @@ const AdminExport: React.FC = () => {
       );
     } catch (err) {
       console.error('Grades export failed:', err);
-      alert(lang === 'AR' ? 'فشل تصدير جداول الدرجات' : 'Failed to export grades');
+      setExportError(lang === 'AR' ? 'فشل تصدير جداول الدرجات' : 'Failed to export grades');
     } finally {
       setIsExportingGrades(false);
     }
@@ -419,6 +434,19 @@ const AdminExport: React.FC = () => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-8 animate-in fade-in duration-500 pb-10">
+      {exportError && (
+        <div className="p-4 rounded-2xl border border-red-500/20 bg-red-500/10 text-red-500 font-bold text-sm flex items-center justify-between gap-4">
+          <span>{exportError}</span>
+          <button
+            type="button"
+            onClick={() => setExportError('')}
+            className="text-red-400 hover:text-red-600 font-black text-lg leading-none"
+            aria-label="Dismiss"
+          >
+            ×
+          </button>
+        </div>
+      )}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
           <h1 className="text-title tracking-tight">{t.export}</h1>
@@ -493,7 +521,7 @@ const AdminExport: React.FC = () => {
               {lang === 'AR' ? 'آلية احتساب الدرجات' : 'Grading Rules'}
             </p>
             <ul className="text-xs leading-relaxed font-medium text-text-secondary space-y-1 list-disc list-inside">
-              <li>{lang === 'AR' ? 'الحضور: عدد المحاضرات الحاضرة × 20 ÷ 12 (من 20)' : 'Attendance: lectures present × 20 ÷ 12 (out of 20)'}</li>
+              <li>{lang === 'AR' ? 'الحضور: 20 − (عدد الغياب × 2)، بحد أدنى 0 (من 20)' : 'Attendance: 20 − (absences × 2), min 0 (out of 20)'}</li>
               <li>{lang === 'AR' ? 'التكاليف: مجموع درجات التكاليف المرصودة' : 'Assignments: sum of graded submission scores'}</li>
               <li>{lang === 'AR' ? 'المشاركة: 3 مشاركات → 10 | 2 → 8 | 1 → 6 | 0 → 0' : 'Participation: 3 → 10 | 2 → 8 | 1 → 6 | 0 → 0'}</li>
             </ul>

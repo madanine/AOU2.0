@@ -1,24 +1,14 @@
 
 import React from 'react';
+import '@/index.css';
 import ReactDOM from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from '@/App';
-import { storage } from '@/lib/storage';
 
-// Initialize data
-storage.seed();
-
-// React Query client with smart caching settings
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 5 * 60 * 1000,       // 5 minutes — data is "fresh" for 5 min
-      gcTime: 10 * 60 * 1000,          // 10 minutes — keep unused data in memory
-      refetchOnWindowFocus: false,      // Don't re-fetch when window regains focus
-      retry: 1,                         // Retry once on failure
-    },
-  },
-});
+// ─────────────────────────────────────────────────────────────────────────────
+// ملاحظة: تم حذف QueryClientProvider لأن النظام يعتمد على storage.ts للـ caching
+// (in-memory cache + localStorage + Promise deduplication + Realtime).
+// لم يكن هناك صفحة واحدة تستخدم react-query فعلياً — كانت تأكل ~13KB من bundle بلا منفعة.
+// ─────────────────────────────────────────────────────────────────────────────
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -28,8 +18,6 @@ if (!rootElement) {
 const root = ReactDOM.createRoot(rootElement);
 root.render(
   <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <App />
-    </QueryClientProvider>
+    <App />
   </React.StrictMode>
 );

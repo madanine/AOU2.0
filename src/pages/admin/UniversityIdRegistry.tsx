@@ -3,10 +3,10 @@ import { useApp } from '@/App';
 import { supabaseService } from '@/lib/supabaseService';
 import { AllowedStudent } from '@/types';
 import { Upload, Plus, Search, Download, Edit2, Trash2, X, Save, Users, CheckCircle, XCircle, Filter, AlertTriangle } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { logAudit } from '@/lib/auditLog';
 
 const UniversityIdRegistry: React.FC = () => {
-    const { t, lang, isDarkMode } = useApp();
+    const { user, t, lang, isDarkMode } = useApp();
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const [students, setStudents] = useState<AllowedStudent[]>([]);
@@ -43,11 +43,11 @@ const UniversityIdRegistry: React.FC = () => {
         };
 
         if (isExportOpen) {
-            document.addEventListener('mousedown', handleClickOutside);
+            document.addEventListener('pointerdown', handleClickOutside);
         }
 
         return () => {
-            document.removeEventListener('mousedown', handleClickOutside);
+            document.removeEventListener('pointerdown', handleClickOutside);
         };
     }, [isExportOpen]);
 
@@ -114,11 +114,49 @@ const UniversityIdRegistry: React.FC = () => {
             return;
         }
 
+        // ✅ AOU 2.0+: حدود صارمة على رفع xlsx — يخفف ثغرة ReDoS في sheetjs
+        //    1. حجم الملف ≤ 5 ميغابايت (ReDoS يحتاج ملفات كبيرة)
+        //    2. أقصى عدد صفوف 10,000 (حماية إضافية)
+        //    3. أقصى طول حقل 200 حرف (يمنع strings عملاقة في cells)
+        const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+        const MAX_ROWS = 10000;
+        const MAX_FIELD_LENGTH = 200;
+
+        if (file.size > MAX_FILE_SIZE) {
+            setUploadMessage(lang === 'AR'
+                ? 'حجم الملف يتجاوز 5 ميغابايت'
+                : 'File size exceeds 5MB');
+            if (fileInputRef.current) fileInputRef.current.value = '';
+            return;
+        }
+
         try {
+            const XLSX = await import('xlsx');
             const data = await file.arrayBuffer();
-            const workbook = XLSX.read(data);
+            // ✅ خيارات قراءة محدودة — لا formulas/styles/HTML (تقليل سطح الهجوم)
+            const workbook = XLSX.read(data, {
+                type: 'array',
+                cellFormula: false,
+                cellHTML: false,
+                cellStyles: false,
+                bookVBA: false,
+                dense: false
+            });
             const sheet = workbook.Sheets[workbook.SheetNames[0]];
+            if (!sheet) {
+                setUploadMessage(lang === 'AR' ? 'الملف فارغ' : 'File is empty');
+                return;
+            }
+
             const rows: any[] = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+
+            if (rows.length > MAX_ROWS) {
+                setUploadMessage(lang === 'AR'
+                    ? `الملف يحتوي على أكثر من ${MAX_ROWS} صف`
+                    : `File exceeds ${MAX_ROWS} rows`);
+                if (fileInputRef.current) fileInputRef.current.value = '';
+                return;
+            }
 
             const studentsToAdd: { universityId: string; name: string }[] = [];
             const seen = new Set<string>();
@@ -127,8 +165,16 @@ const UniversityIdRegistry: React.FC = () => {
                 const row = rows[i];
                 if (!row[0] || !row[1]) continue;
 
-                const universityId = String(row[0]).trim();
-                const name = String(row[1]).trim();
+                let universityId = String(row[0]).trim();
+                let name = String(row[1]).trim();
+
+                // قطع القيم الطويلة جداً قبل المعالجة (حماية من ReDoS)
+                if (universityId.length > MAX_FIELD_LENGTH) {
+                    universityId = universityId.slice(0, MAX_FIELD_LENGTH);
+                }
+                if (name.length > MAX_FIELD_LENGTH) {
+                    name = name.slice(0, MAX_FIELD_LENGTH);
+                }
 
                 if (!universityId || !name) continue;
                 if (seen.has(universityId)) continue;
@@ -161,6 +207,7 @@ const UniversityIdRegistry: React.FC = () => {
         setAddError('');
         try {
             await supabaseService.addAllowedStudent(formData.universityId, formData.name);
+            if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'add_university_id', targetType: 'allowed_student', details: { targetName: formData.name, universityId: formData.universityId } });
             setFormData({ universityId: '', name: '' });
             setIsAddModalOpen(false);
             loadData();
@@ -209,6 +256,7 @@ const UniversityIdRegistry: React.FC = () => {
         setDeleteError('');
         try {
             await supabaseService.deleteAllowedStudent(studentToDelete.id);
+            if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'delete_university_id', targetType: 'allowed_student', targetId: studentToDelete.id, details: { targetName: studentToDelete.name, universityId: studentToDelete.universityId } });
             setIsDeleteModalOpen(false);
             setStudentToDelete(null);
             loadData();
@@ -217,7 +265,8 @@ const UniversityIdRegistry: React.FC = () => {
         }
     };
 
-    const exportToExcel = (exportFilter: 'all' | 'available' | 'used') => {
+    const exportToExcel = async (exportFilter: 'all' | 'available' | 'used') => {
+        const XLSX = await import('xlsx');
         let dataToExport = students;
 
         if (exportFilter === 'available') {

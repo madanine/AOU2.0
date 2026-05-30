@@ -1,10 +1,12 @@
-﻿import React, { useState } from 'react';
+﻿import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useApp } from '@/App';
 import { supabaseService } from '@/lib/supabaseService';
 import { User, Major, Language } from '@/types';
 import { User as UserIcon, Mail, Phone, ArrowRight, ShieldCheck, Loader2, Eye, EyeOff, Sun, Moon, Globe, Calendar } from 'lucide-react';
 import { COUNTRIES, getCountryName } from '@/lib/countries';
+import { checkRateLimit, recordFailedAttempt, resetRateLimit } from '@/lib/rateLimit';
+import PasswordStrength from '@/components/PasswordStrength';
 
 const SignupPage: React.FC = () => {
   const { setUser, t, lang, settings, setLang, isDarkMode, toggleDarkMode } = useApp();
@@ -25,7 +27,14 @@ const SignupPage: React.FC = () => {
 
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
   const [showPassword, setShowPassword] = useState(false);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setInterval(() => setCooldown(p => p <= 1 ? 0 : p - 1), 1000);
+    return () => clearInterval(timer);
+  }, [cooldown]);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [nationalitySearch, setNationalitySearch] = useState('');
   const [showNationalityDropdown, setShowNationalityDropdown] = useState(false);
@@ -49,6 +58,14 @@ const SignupPage: React.FC = () => {
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    const rl = checkRateLimit('signup');
+    if (!rl.allowed) {
+      setCooldown(rl.remainingSeconds);
+      setError(lang === 'AR' ? `محاولات كثيرة — انتظر ${rl.remainingSeconds} ثانية` : `Too many attempts — wait ${rl.remainingSeconds}s`);
+      return;
+    }
+
     setIsLoading(true);
     setError('');
 
@@ -131,14 +148,14 @@ const SignupPage: React.FC = () => {
     const idCheck = await supabaseService.checkUniversityId(cleanData.universityId);
 
     if (!idCheck || !idCheck.exists) {
-      // University ID not found in registry
+      recordFailedAttempt('signup');
       setError(t.idNotRegistered);
       setIsLoading(false);
       return;
     }
 
     if (idCheck.isUsed) {
-      // University ID already used
+      recordFailedAttempt('signup');
       setError(t.idAlreadyUsed);
       setIsLoading(false);
       return;
@@ -159,26 +176,36 @@ const SignupPage: React.FC = () => {
       });
 
       if (authUser) {
-        // Mark university ID as used
+        resetRateLimit('signup');
+        // ✅ مهم: مَيِّز الرقم الجامعي كمستخدَم قبل الانتقال — يمنع تكرار التسجيل.
+        //   لو فشل، لا تنتقل ولا تجعل المستخدم في حالة غامضة.
         try {
           await supabaseService.markUniversityIdAsUsed(cleanData.universityId, authUser.id);
-        } catch (markError) {
+        } catch (markError: any) {
           console.error('Failed to mark ID as used:', markError);
-          // Continue anyway - user is created
+          await supabaseService.signOut().catch(() => {});
+          setError(lang === 'AR' ? 'تعذر إكمال التسجيل، حاول مرة أخرى' : 'Could not complete registration, please retry');
+          setIsLoading(false);
+          return;
         }
 
-        setTimeout(async () => {
-          try {
-            const profile = await supabaseService.getProfile(authUser.id);
-            setUser(profile);
-            navigate('/student/registration');
-          } catch (e) {
-            console.error('Wait for profile failed', e);
-            navigate('/auth/login');
-          }
-        }, 1500);
+        // ✅ انتظار قصير لإتاحة handle_new_user trigger لإنشاء profile، ثم await بدلاً من setTimeout
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        try {
+          const profile = await supabaseService.getProfile(authUser.id);
+          setUser(profile);
+          navigate('/student/registration');
+        } catch (e) {
+          console.error('Wait for profile failed', e);
+          navigate('/auth/login');
+        } finally {
+          setIsLoading(false);
+        }
+      } else {
+        setIsLoading(false);
       }
     } catch (err: any) {
+      recordFailedAttempt('signup');
       console.error('Signup error:', err);
       let errorMsg = err.message;
       if (lang === 'AR') {
@@ -198,7 +225,7 @@ const SignupPage: React.FC = () => {
   const inputClasses = "w-full pl-10 pr-4 py-3 bg-transparent border border-border rounded-xl focus:ring-2 focus:ring-primary focus:bg-surface outline-none transition-all text-sm font-bold text-text-primary placeholder:opacity-50";
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center bg-background p-4 relative overflow-hidden">
+    <div className="min-h-dvh flex flex-col items-center justify-center bg-background p-4 relative overflow-y-auto">
       {/* Background Depth Effect */}
       <div className="absolute inset-0 bg-premium-radial opacity-60 pointer-events-none"></div>
 
@@ -311,6 +338,7 @@ const SignupPage: React.FC = () => {
               </div>
 
               <div className="space-y-1">
+                <PasswordStrength password={formData.password} lang={lang} />
                 <label className="text-[10px] font-black uppercase tracking-widest ml-1 block text-text-secondary">
                   {lang === 'AR' ? 'تأكيد كلمة المرور' : 'Confirm Password'}
                 </label>
@@ -494,10 +522,12 @@ const SignupPage: React.FC = () => {
 
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || cooldown > 0}
               className="w-full py-4 mt-4 text-white font-black uppercase tracking-widest rounded-[1.5rem] shadow-premium hover:shadow-premium-hover bg-gold-gradient active:scale-[0.98] transition-all flex items-center justify-center gap-3 disabled:opacity-50"
             >
-              {isLoading ? (
+              {cooldown > 0 ? (
+                <>{cooldown}s</>
+              ) : isLoading ? (
                 <>
                   {lang === 'AR' ? 'جاري إنشاء الحساب...' : 'Creating Account...'}
                   <Loader2 className="animate-spin" size={20} />

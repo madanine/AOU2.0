@@ -1,12 +1,21 @@
 
-import React, { useState, useEffect, createContext, useContext, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, createContext, useContext, lazy, Suspense } from 'react';
 import { HashRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { storage } from '@/lib/storage';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { supabase } from '@/lib/supabase';
 import { supabaseService } from '@/lib/supabaseService';
 import { User, Language, SiteSettings } from '@/types';
 import { TRANSLATIONS } from '@/lib/constants';
+import { initErrorReporter, reportEvent } from '@/lib/errorReporter';
+import { initWebVitals } from '@/lib/webVitals';
+import { defaultRouteForUser } from '@/lib/accessControl';
+import OfflineIndicator from '@/components/OfflineIndicator';
+import PageSkeleton from '@/components/PageSkeleton';
 import './print-styles.css';
+
+initErrorReporter();
+initWebVitals();
 
 // ─── Eagerly loaded (critical path - user sees these immediately) ──────────
 import LoginPage from '@/pages/auth/Login';
@@ -26,6 +35,9 @@ const StudentAssignments = lazy(() => import('@/pages/student/Assignments'));
 const StudentAssignmentSubmission = lazy(() => import('@/pages/student/AssignmentSubmission'));
 const StudentExams = lazy(() => import('@/pages/student/Exams'));
 const StudentTranscript = lazy(() => import('@/pages/student/Transcript'));
+const StudentRequests = lazy(() => import('@/pages/student/Requests'));
+const StudentCalendar = lazy(() => import('@/pages/student/Calendar'));
+const StudentMessages = lazy(() => import('@/pages/student/Messages'));
 
 // Admin pages
 const AdminDashboard = lazy(() => import('@/pages/admin/Dashboard'));
@@ -43,21 +55,19 @@ const ChangePassword = lazy(() => import('@/pages/admin/ChangePassword'));
 const UniversityIdRegistry = lazy(() => import('@/pages/admin/UniversityIdRegistry'));
 const AdminExams = lazy(() => import('@/pages/admin/Exams'));
 const AdminTranscripts = lazy(() => import('@/pages/admin/Transcripts'));
+const AdminAuditLog = lazy(() => import('@/pages/admin/AuditLog'));
+const AdminRequests = lazy(() => import('@/pages/admin/Tickets').then(m => ({ default: m.AdminRequests })));
+const AdminAppeals = lazy(() => import('@/pages/admin/Tickets').then(m => ({ default: m.AdminAppeals })));
+const AdminWaitlist = lazy(() => import('@/pages/admin/Waitlist'));
+const AdminCalendar = lazy(() => import('@/pages/admin/Calendar'));
+const AdminNotifications = lazy(() => import('@/pages/admin/Notifications'));
+const AdminMessages = lazy(() => import('@/pages/admin/Tickets').then(m => ({ default: m.AdminMessages })));
+const NotificationsInbox = lazy(() => import('@/pages/Notifications'));
 
 // Supervisor pages
 const SupervisorDashboard = lazy(() => import('@/pages/supervisor/Dashboard'));
 
-// ─── Suspense fallback spinner (lightweight, no dependencies) ─────────────
-const PageLoader: React.FC = () => (
-  <div className="fixed inset-0 flex items-center justify-center bg-[var(--background)]">
-    <div className="flex flex-col items-center gap-3">
-      <div className="w-8 h-8 border-2 border-[var(--primary)] border-t-transparent rounded-full animate-spin" />
-      <p className="text-[10px] font-black uppercase tracking-widest text-[var(--text-secondary)] animate-pulse">
-        Loading...
-      </p>
-    </div>
-  </div>
-);
+// ─── Suspense fallback — skeleton بدل spinner (أفضل نفسياً) ──────────────
 
 interface AppContextType {
   user: User | null;
@@ -87,6 +97,8 @@ const App: React.FC = () => {
   const [settings, setSettings] = useState<SiteSettings>(storage.getSettings());
   const [isLoading, setIsLoading] = useState(true);
   const [dataReady, setDataReady] = useState(storage.isInitialized);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const prevUserRef = useRef<User | null>(storage.getAuthUser());
 
   const [isDarkMode, setIsDarkMode] = useState(() => {
     const stored = localStorage.getItem('aou_dark_mode');
@@ -98,38 +110,61 @@ const App: React.FC = () => {
   useEffect(() => {
     // ✅ Frontend cache versioning — يحل مشكلة cache القديم على Android/Samsung
     // غيّر APP_VERSION مع كل تحديث مهم لإجبار المستخدمين على تحميل النسخة الجديدة
-    const APP_VERSION = "1.0.7";
+    const APP_VERSION = "1.8.2";
     const storedVersion = localStorage.getItem("app_version");
 
     if (!storedVersion) {
       // أول دخول — خزّن الـ version بدون reload
       localStorage.setItem("app_version", APP_VERSION);
     } else if (storedVersion !== APP_VERSION) {
-      // نسخة قديمة — امسح الـ cache وأعد التحميل مرة واحدة
-      localStorage.removeItem("last_sync_time");
-      localStorage.setItem("app_version", APP_VERSION);
-      window.location.reload();
+      // نسخة قديمة — سجّل خروج من Supabase ثم امسح localStorage وأعد التحميل
+      supabase.auth.signOut().catch(() => {}).finally(() => {
+        storage.clearAllAppData();
+        localStorage.setItem("app_version", APP_VERSION);
+        localStorage.setItem('app_stuck_count', '0');
+        window.location.reload();
+      });
       return;
     }
 
-    // ✅ Stuck state detection — لو الـ app علق في تحميل سابق، امسح آخر sync time لإجبار sync جديد نظيف
-    const stuck = localStorage.getItem('app_stuck');
-    if (stuck === 'true') {
-      console.warn('Detected stuck state — clearing sync cache');
-      localStorage.removeItem('last_sync_time');
+    // ✅ Stuck state detection — 3 محاولات فاشلة متتالية فقط = تنظيف
+    const stuckCount = parseInt(localStorage.getItem('app_stuck_count') || '0', 10);
+
+    if (stuckCount >= 3) {
+      supabase.auth.signOut().catch(() => {}).finally(() => {
+        storage.clearAllAppData();
+        localStorage.setItem("app_version", APP_VERSION);
+        localStorage.setItem('app_stuck_count', '0');
+        // ✅ علامة تُسجَّل بعد المسح (تنجو منه) لنعرف كم مستخدم يصطدم بهذا المسار
+        localStorage.setItem('aou_stuck_recovered', new Date().toISOString());
+        window.location.reload();
+      });
+      return;
     }
-    localStorage.setItem('app_stuck', 'true');
+
+    // الـ counter يزيد فقط لو init() علق (لم يصل لـ finally). الـ finally يصفّره دائماً.
+    localStorage.setItem('app_stuck_count', String(stuckCount + 1));
+
+    // ✅ telemetry: لو وصلنا هنا بعد تعافٍ من حالة عالقة، سجّل الحدث مرة واحدة
+    try {
+      const recoveredAt = localStorage.getItem('aou_stuck_recovered');
+      if (recoveredAt) {
+        localStorage.removeItem('aou_stuck_recovered');
+        reportEvent(`app_stuck_recovery (was stuck at ${recoveredAt})`);
+      }
+    } catch { /* تجاهل */ }
 
     const init = async () => {
       let didFinish = false;
 
-      // ✅ Fail-safe timeout — لو أي await علق، نفتح الـ UI بعد 6 ثواني بدون انتظار
+      // ✅ Fail-safe timeout — لو أي await علق، نفتح الـ UI بعد 10 ثواني بدون انتظار
+      //    (مرفوع من 6 → 10 لدعم 3G/شبكات بطيئة. الـ _syncSecondaryData يكمل في الخلفية.)
       const timeout = setTimeout(() => {
         if (!didFinish) {
           console.warn('Init timeout — forcing UI render');
           setIsLoading(false);
         }
-      }, 6000);
+      }, 10000);
 
       try {
         // 1. Always sync settings from Supabase (Publicly accessible branding)
@@ -149,11 +184,25 @@ const App: React.FC = () => {
               const profile = await supabaseService.getProfile(session.user.id);
               setUserState(profile);
               storage.setAuthUser(profile);
+              // ✅ خط أساس لوقت بدء الجلسة (للمقارنة مع sessions_revoked_at). لا نُعيد ضبطه إن وُجد.
+              if (!localStorage.getItem('aou_session_start')) {
+                localStorage.setItem('aou_session_start', String(Date.now()));
+              }
               // On mobile, localStorage may be wiped so _syncSecondaryData ran with
               // currentUser=null and skipped enrollments. Re-run it now that we know
               // the user identity. Bypasses the cache intentionally (secondary data only).
               const isAdmin = profile.role === 'admin' || profile.role === 'supervisor';
               storage._syncSecondaryData(profile, isAdmin).catch(e => console.error('Re-sync secondary data failed:', e));
+
+              // ✅ Preload Dashboard chunk حسب دور المستخدم — انتقال فوري بعد init
+              // بدلاً من lazy load + Suspense spinner عند أول دخول للـ /dashboard
+              if (profile.role === 'student') {
+                import('@/pages/student/Dashboard').catch(() => {});
+              } else if (profile.role === 'admin') {
+                import('@/pages/admin/Dashboard').catch(() => {});
+              } else if (profile.role === 'supervisor') {
+                import('@/pages/supervisor/Dashboard').catch(() => {});
+              }
             } catch (e) {
               console.error('Failed to fetch profile on init', e);
             }
@@ -161,9 +210,6 @@ const App: React.FC = () => {
         } catch (e) {
           console.error('getSession failed:', e);
         }
-
-        // Seed defaults if needed (uses already-synced data from above)
-        storage.seed();
 
         // Update local state with latest settings (already synced above)
         setDataReady(storage.isInitialized);
@@ -180,7 +226,7 @@ const App: React.FC = () => {
         didFinish = true;
         clearTimeout(timeout);
         setIsLoading(false);
-        localStorage.removeItem('app_stuck'); // ✅ الـ init نجح — امسح علامة الـ stuck
+        localStorage.setItem('app_stuck_count', '0'); // الـ init نجح — صفّر العداد
       }
     };
     init();
@@ -193,12 +239,30 @@ const App: React.FC = () => {
           const profile = await supabaseService.getProfile(session.user.id);
           setUserState(profile);
           storage.setAuthUser(profile);
+          // ✅ تسجيل دخول جديد — اضبط خط أساس وقت الجلسة من جديد
+          localStorage.setItem('aou_session_start', String(Date.now()));
+          // ✅ Preload Dashboard فور SIGNED_IN — انتقال فوري بدلاً من lazy load
+          if (profile.role === 'student') {
+            import('@/pages/student/Dashboard').catch(() => {});
+          } else if (profile.role === 'admin') {
+            import('@/pages/admin/Dashboard').catch(() => {});
+          } else if (profile.role === 'supervisor') {
+            import('@/pages/supervisor/Dashboard').catch(() => {});
+          }
         } catch (e) {
           console.error('Auth change profile fetch failed', e);
         }
       } else if (event === 'SIGNED_OUT') {
+        const wasManual = sessionStorage.getItem('aou_manual_logout');
+        sessionStorage.removeItem('aou_manual_logout');
+        if (prevUserRef.current && !wasManual) {
+          setSessionExpired(true);
+          setTimeout(() => setSessionExpired(false), 6000);
+        }
+        prevUserRef.current = null;
         setUserState(null);
         storage.setAuthUser(null);
+        storage.stopRealtime().catch(e => console.warn('stopRealtime on SIGNED_OUT failed:', e));
       }
     });
 
@@ -207,9 +271,64 @@ const App: React.FC = () => {
       setDataReady(storage.isInitialized);
     });
 
+    // ✅ إعادة التحقق من صلاحية الجلسة: حذف الحساب / إيقافه / تغيير رمزه → إخراج فوري
+    const forceLogout = async (reason: 'deleted' | 'disabled' | 'revoked') => {
+      try { sessionStorage.setItem('aou_manual_logout', '1'); } catch { }
+      await supabase.auth.signOut().catch(() => { });
+      storage.clearAllAppData();
+      try { sessionStorage.setItem('aou_forced_logout', reason); } catch { }
+      window.location.reload();
+    };
+
+    let lastValidate = 0;
+    const validateSession = async () => {
+      // ✅ throttle: استدعاء واحد على الأكثر كل 30ث (يمنع تكرار عند تبديل التبويبات)
+      const now = Date.now();
+      if (now - lastValidate < 30_000) return;
+      lastValidate = now;
+      let session: Awaited<ReturnType<typeof supabaseService.getSession>>;
+      try { session = await supabaseService.getSession(); } catch { return; }
+      if (!session) return; // غير مسجّل دخول أصلاً
+      let profile: User | null = null;
+      try {
+        profile = await supabaseService.getProfile(session.user.id);
+      } catch (e: any) {
+        // ✅ نُخرج فقط عند تأكّد الحذف (الاستعلام نجح بلا صف).
+        //    أخطاء الشبكة/الانقطاع المؤقتة تُتجاهَل لتفادي خروج خاطئ.
+        if (e?.message === 'PROFILE_NOT_FOUND') return forceLogout('deleted');
+        return;
+      }
+      if (!profile) return forceLogout('deleted');
+      if (profile.isDisabled) return forceLogout('disabled');
+      const revokedAt = profile.sessionsRevokedAt ? Date.parse(profile.sessionsRevokedAt) : 0;
+      const sessionStart = parseInt(localStorage.getItem('aou_session_start') || '0', 10);
+      // +5s هامش لانحراف ساعة الخادم عن الجهاز
+      if (revokedAt && sessionStart && revokedAt > sessionStart + 5000) {
+        return forceLogout('revoked');
+      }
+    };
+
+    const validateIv = setInterval(validateSession, 60_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') validateSession(); };
+    document.addEventListener('visibilitychange', onVisible);
+    const initialValidate = setTimeout(validateSession, 3000);
+
+    const handleSessionExpired = () => {
+      setSessionExpired(true);
+      setUserState(null);
+      storage.setAuthUser(null);
+      setTimeout(() => setSessionExpired(false), 6000);
+    };
+    window.addEventListener('aou:session-expired', handleSessionExpired);
+
     return () => {
       subscription.unsubscribe();
       unsubscribeStorage();
+      window.removeEventListener('aou:session-expired', handleSessionExpired);
+      clearInterval(validateIv);
+      clearTimeout(initialValidate);
+      document.removeEventListener('visibilitychange', onVisible);
+      storage.stopRealtime().catch(() => {});
     };
   }, []);
 
@@ -243,7 +362,28 @@ const App: React.FC = () => {
   const setUser = (u: User | null) => {
     storage.setAuthUser(u);
     setUserState(u);
+    prevUserRef.current = u;
   };
+
+  useEffect(() => {
+    if (!user) return;
+    const prefetch = () => {
+      if (user.role === 'student') {
+        import('@/pages/student/MyCourses').catch(() => {});
+        import('@/pages/student/Assignments').catch(() => {});
+        import('@/pages/student/Exams').catch(() => {});
+      } else if (user.role === 'admin') {
+        import('@/pages/admin/Students').catch(() => {});
+        import('@/pages/admin/Courses').catch(() => {});
+        import('@/pages/admin/Enrollments').catch(() => {});
+      }
+    };
+    if ('requestIdleCallback' in window) {
+      (window as any).requestIdleCallback(prefetch);
+    } else {
+      setTimeout(prefetch, 2000);
+    }
+  }, [user?.role]);
 
   const setLang = (l: Language) => {
     storage.setLanguage(l);
@@ -305,6 +445,20 @@ const App: React.FC = () => {
   const isLoginPage = !user && window.location.hash.includes('/auth/login');
 
   return (
+    <ErrorBoundary lang={lang}>
+    <OfflineIndicator lang={lang} />
+    {sessionExpired && (
+      <div style={{
+        position: 'fixed', top: 0, left: 0, right: 0, zIndex: 99998,
+        background: '#f59e0b', color: '#1a1410', padding: '10px 16px',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+        fontSize: '12px', fontWeight: 800, letterSpacing: '0.05em', textTransform: 'uppercase',
+        direction: lang === 'AR' ? 'rtl' : 'ltr',
+      }}>
+        {lang === 'AR' ? 'انتهت جلستك — يرجى تسجيل الدخول مرة أخرى' : 'Session expired — please log in again'}
+        <button onClick={() => setSessionExpired(false)} style={{ marginInlineStart: '12px', background: 'rgba(0,0,0,0.15)', border: 'none', color: 'inherit', borderRadius: '4px', padding: '2px 8px', cursor: 'pointer', fontWeight: 900, fontSize: '11px' }}>✕</button>
+      </div>
+    )}
     <AppContext.Provider value={{
       user, setUser, lang, setLang, t, settings, updateSettings, translate,
       isDarkMode, toggleDarkMode, dataReady
@@ -315,12 +469,12 @@ const App: React.FC = () => {
         <Router>
           <Routes>
             {/* Auth routes — eagerly loaded, no Suspense needed */}
-            <Route path="/auth/login" element={!user ? <LoginPage /> : <Navigate to={user.role === 'admin' ? "/admin/dashboard" : (user.role === 'supervisor' ? "/supervisor/dashboard" : "/student/dashboard")} />} />
-            <Route path="/auth/signup" element={!user ? <SignupPage /> : <Navigate to="/student/dashboard" />} />
+            <Route path="/auth/login" element={!user ? <LoginPage /> : <Navigate to={defaultRouteForUser(user)} />} />
+            <Route path="/auth/signup" element={!user ? <SignupPage /> : <Navigate to={defaultRouteForUser(user)} />} />
 
             {/* All authenticated routes — wrapped in Suspense for lazy loading */}
             <Route element={
-              <Suspense fallback={<PageLoader />}>
+              <Suspense fallback={<PageSkeleton />}>
                 {user ? <MainLayout /> : <Navigate to="/auth/login" />}
               </Suspense>
             }>
@@ -335,6 +489,9 @@ const App: React.FC = () => {
               <Route path="/student/assignments/:courseId" element={<StudentAssignmentSubmission />} />
               <Route path="/student/exams" element={<StudentExams />} />
               <Route path="/student/transcript" element={<StudentTranscript />} />
+              <Route path="/student/requests" element={<StudentRequests />} />
+              <Route path="/student/calendar" element={<StudentCalendar />} />
+              <Route path="/student/messages" element={<StudentMessages />} />
 
               {/* Admin Routes */}
               <Route path="/admin/dashboard" element={<AdminDashboard />} />
@@ -351,11 +508,15 @@ const App: React.FC = () => {
               <Route path="/admin/transcripts" element={<AdminTranscripts />} />
               <Route path="/admin/admins" element={<AdminManagement />} />
               <Route path="/admin/change-password" element={<ChangePassword />} />
-              <Route path="/admin/registry" element={
-                user?.role === 'admin' && (user?.fullAccess || user?.canAccessRegistry) ?
-                  <UniversityIdRegistry /> :
-                  <Navigate to="/admin/dashboard" />
-              } />
+              <Route path="/admin/audit-log" element={<AdminAuditLog />} />
+              <Route path="/admin/registry" element={<UniversityIdRegistry />} />
+              <Route path="/admin/requests" element={<AdminRequests />} />
+              <Route path="/admin/appeals" element={<AdminAppeals />} />
+              <Route path="/admin/waitlist" element={<AdminWaitlist />} />
+              <Route path="/admin/calendar" element={<AdminCalendar />} />
+              <Route path="/admin/notifications" element={<AdminNotifications />} />
+              <Route path="/admin/messages" element={<AdminMessages />} />
+              <Route path="/notifications" element={<NotificationsInbox />} />
 
               {/* Supervisor Routes */}
               <Route path="/supervisor/dashboard" element={<SupervisorDashboard />} />
@@ -369,6 +530,7 @@ const App: React.FC = () => {
         </Router>
       )}
     </AppContext.Provider>
+    </ErrorBoundary>
   );
 };
 

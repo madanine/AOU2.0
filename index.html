@@ -3,323 +3,67 @@
 
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-  <meta http-equiv="Pragma" content="no-cache">
-  <meta http-equiv="Expires" content="0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="google" content="notranslate" />
+  <meta name="theme-color" content="#C6A54A" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="format-detection" content="telephone=no" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.supabase.co; connect-src 'self' https://*.supabase.co wss://*.supabase.co; frame-src 'none'; object-src 'none'; base-uri 'self';" />
   <title>American Open University - Registration Portal</title>
-  <link rel="icon" type="image/png" href="/favicon.ico" />
+
+  <!-- Icons -->
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
   <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="manifest" href="/manifest.json" />
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <!-- manifest يُحقن تلقائياً بواسطة vite-plugin-pwa (manifest.webmanifest) — لا تكرّره هنا -->
+
+  <!-- Fonts: preconnect first for faster load, then load with display=swap -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Cairo:wght@300;400;500;600;700;800;900&display=swap"
-    rel="stylesheet">
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Cairo:wght@400;600;700;800;900&display=swap"
+    rel="stylesheet"
+  />
 
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            primary: 'var(--primary)',
-            'primary-hover': 'var(--primary-hover)',
-            success: 'var(--success)',
-            'success-soft': 'var(--success-soft)',
-            background: 'var(--background)',
-            card: 'var(--card-bg)',
-            surface: 'var(--surface-bg)',
-            border: 'var(--border-color)',
-            'text-primary': 'var(--text-primary)',
-            'text-secondary': 'var(--text-secondary)'
-          },
-          boxShadow: {
-            'premium': '0 4px 20px rgba(198,165,74,0.08)',
-            'premium-hover': '0 8px 32px rgba(212,175,55,0.2)',
-            'dark-premium': '0 12px 40px rgba(0,0,0,0.6)',
-            'glow': '0 0 24px rgba(212,175,55,0.18)',
-            'glow-strong': '0 0 48px rgba(212,175,55,0.32)',
-            'gold-inset': 'inset 0 1px 0 rgba(212,175,55,0.15)'
-          }
-        }
-      }
-    }
-  </script>
-
+  <!-- ✅ Critical CSS — يمنع flash of unstyled content (FOUC) -->
   <style>
-    .bg-gold-gradient {
-      background: linear-gradient(135deg, #D4AF37 0%, #C6A54A 50%, #B8922E 100%);
-    }
-    .bg-premium-radial {
-      background-image: radial-gradient(circle at top right, rgba(212,175,55,0.08), transparent 60%);
-    }
-    .text-title {
-      font-size: 1.5rem;
-      line-height: 2rem;
-      font-weight: 900;
-      color: var(--text-primary);
-    }
-    @media (min-width: 768px) {
-      .text-title {
-        font-size: 1.875rem;
-        line-height: 2.25rem;
-      }
-    }
-    .text-section {
-      font-size: 1.25rem;
-      line-height: 1.75rem;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    .text-card {
-      font-size: 1.125rem;
-      line-height: 1.75rem;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-  </style>
-
-  <style>
-    /* Strict global rtl/ltr font enforcement */
-    html[dir="rtl"] {
-      font-family: 'Cairo', sans-serif !important;
-    }
-
-    html[dir="ltr"] {
-      font-family: 'Inter', sans-serif !important;
-    }
-
-    :root {
-      /* Premium Light: Warm Ivory-Gold Identity */
-      --primary: #C6A54A;
-      --primary-hover: #B8922E;
-      --secondary: #B8922E;
-      --accent: #D4AF37;
-      --success: #3F6F4E;
-      --success-soft: #6E9F7A;
-      --background: #F5F0E8;
-      --surface-bg: #EDE6D6;
-      --card-bg: #FDFAF4;
-      --text-primary: #1A1410;
-      --text-secondary: #6B5E4A;
-      --border-color: #E8DCC8;
-      --transition-speed: 0.35s;
-      --gold-glow: rgba(212, 175, 55, 0.18);
-      --surface-elevated: #FFFFFF;
-    }
-
-    html.dark {
-      /* Premium Dark: Deep Charcoal + Gold Identity */
-      --primary: #D4AF37;
-      --primary-hover: #F3E5AB;
-      --secondary: #C6A54A;
-      --accent: #F3E5AB;
-      --success: #4C8B5F;
-      --success-soft: #6E9F7A;
-      --background: #050505;
-      --surface-bg: #0A0A0A;
-      --card-bg: #141414;
-      --text-primary: #F5F0E8;
-      --text-secondary: #A89070;
-      --border-color: rgba(212, 175, 55, 0.1);
-      --gold-glow: rgba(212, 175, 55, 0.22);
-      --surface-elevated: #1C1C1C;
-    }
-
+    /* Critical above-the-fold styles — render قبل تحميل الـ JS */
+    html { background: #fafafa; }
+    html.dark { background: #0a0a0a; }
     body {
       margin: 0;
-      background-color: var(--background);
-      color: var(--text-primary);
-      transition: background-color var(--transition-speed) cubic-bezier(0.4, 0, 0.2, 1),
-        color var(--transition-speed) cubic-bezier(0.4, 0, 0.2, 1),
-        border-color var(--transition-speed) cubic-bezier(0.4, 0, 0.2, 1);
+      font-family: 'Cairo', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
     }
-
-    * {
-      transition: background-color var(--transition-speed) cubic-bezier(0.4, 0, 0.2, 1),
-        border-color var(--transition-speed) cubic-bezier(0.4, 0, 0.2, 1),
-        color var(--transition-speed) cubic-bezier(0.4, 0, 0.2, 1);
+    #root { min-height: 100vh; }
+    /* Initial loader spinner — يظهر فوراً قبل تحميل React */
+    .__initial-loader {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: #fafafa;
     }
-
-    /* Scrollbar Styling */
-    .custom-scrollbar::-webkit-scrollbar {
-      width: 6px;
+    html.dark .__initial-loader { background: #0a0a0a; }
+    .__initial-spinner {
+      width: 32px; height: 32px; border: 2px solid #C6A54A; border-top-color: transparent;
+      border-radius: 50%; animation: __spin 0.8s linear infinite;
     }
-
-    .custom-scrollbar::-webkit-scrollbar-track {
-      background: transparent;
-    }
-
-    .custom-scrollbar::-webkit-scrollbar-thumb {
-      background: rgba(198, 165, 74, 0.3);
-      border-radius: 10px;
-    }
-
-    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-      background: var(--primary);
-    }
-
-    /* ═══════════════════════════════════════════════
-       PREMIUM FOUNDATION — Global Dark/Light Systems
-       ═══════════════════════════════════════════════ */
-
-    /* Dark mode: Subtle gold ambient at top-right of page */
-    html.dark body {
-      background-image: radial-gradient(ellipse at 80% 0%,
-          rgba(212, 175, 55, 0.04) 0%,
-          transparent 55%);
-    }
-
-    /* Light mode: Warm ivory ambient */
-    html:not(.dark) body {
-      background-image: radial-gradient(ellipse at 90% 0%,
-          rgba(198, 165, 74, 0.07) 0%,
-          transparent 50%);
-    }
-
-    /* Premium card borders in dark mode */
-    html.dark [class*="bg-card"],
-    html.dark .bg-card {
-      box-shadow:
-        0 1px 3px rgba(0, 0, 0, 0.4),
-        inset 0 1px 0 rgba(212, 175, 55, 0.06);
-    }
-
-    /* Gold shimmer on sidebar active state */
-    html.dark .bg-gold-gradient {
-      box-shadow:
-        0 4px 16px rgba(212, 175, 55, 0.25),
-        inset 0 1px 0 rgba(255, 255, 255, 0.12);
-    }
-
-    /* ── Dark mode contrast fixes ─────────────────────────────────────────── */
-
-    /* Icon wrapper backgrounds (rgba gold on dark = too faint → boost opacity) */
-    html.dark [style*="rgba(212,175,55,0.1"],
-    html.dark [style*="rgba(212, 175, 55, 0.1"] {
-      background-color: rgba(212, 175, 55, 0.18) !important;
-    }
-    html.dark [style*="rgba(200,168,75,0.1"],
-    html.dark [style*="rgba(200, 168, 75, 0.1"] {
-      background-color: rgba(200, 168, 75, 0.18) !important;
-    }
-
-    /* Stat cards: gold-accent icon wrapper in dark mode */
-    html.dark [style*="rgba(212,175,55,0.12"],
-    html.dark [style*="rgba(212, 175, 55, 0.12"] {
-      background-color: rgba(212, 175, 55, 0.22) !important;
-    }
-
-    /* Badge/pill text on gold backgrounds must be dark (not white) in both modes */
-    .bg-gold-gradient.text-white {
-      color: #fff !important;
-    }
-
-    /* In dark mode, elements that hardcode white text on gold backgrounds */
-    html.dark .text-primary {
-      color: var(--primary) !important;
-    }
-
-    /* Ensure text-text-secondary stays legible on gold light backgrounds in dark mode */
-    html.dark .text-text-secondary {
-      color: var(--text-secondary);
-    }
-
-    /* Fix: primary-colored sections with text that needs dark contrast in dark mode */
-    html.dark [class*="text-primary/"] {
-      color: var(--primary);
-    }
-
-    /* Sidebar/nav active label: gold bg + light text visible in dark */
-    html.dark .bg-primary\/10 {
-      background-color: rgba(212, 175, 55, 0.15) !important;
-    }
-
-    /* ── Dark mode: Fix all input/select/textarea text color globally ───────── */
-    /* This is the authoritative fix — white text on dark fields in dark mode */
-    html.dark input,
-    html.dark input[type="text"],
-    html.dark input[type="email"],
-    html.dark input[type="password"],
-    html.dark input[type="tel"],
-    html.dark input[type="number"],
-    html.dark input[type="date"],
-    html.dark input[type="search"],
-    html.dark textarea,
-    html.dark select {
-      color: var(--text-primary) !important;
-      background-color: var(--surface-bg) !important;
-      border-color: var(--border-color) !important;
-    }
-
-    /* Fix option elements inside selects in dark mode */
-    html.dark option {
-      background-color: var(--card-bg);
-      color: var(--text-primary);
-    }
-
-    /* Fix modal containers that use hardcoded bg-white or bg-gray-50 */
-    html.dark .bg-white {
-      background-color: var(--card-bg) !important;
-    }
-    html.dark .bg-gray-50 {
-      background-color: var(--surface-bg) !important;
-    }
-
-    /* Fix text inside modals: headings and labels that may be hardcoded gray */
-    html.dark .text-gray-900 {
-      color: var(--text-primary) !important;
-    }
-    html.dark .text-gray-700,
-    html.dark .text-gray-600 {
-      color: var(--text-secondary) !important;
-    }
-    html.dark .text-gray-400 {
-      color: var(--text-secondary) !important;
-    }
-
-    /* Fix table cells and rows that may lose color in dark mode */
-    html.dark td,
-    html.dark th {
-      color: var(--text-primary);
-    }
-
-    /* Fix border-gray classes */
-    html.dark .border-gray-100,
-    html.dark .border-gray-200 {
-      border-color: var(--border-color) !important;
-    }
-
-    /* Badge text on success (green) in dark mode */
-    html.dark [class*="bg-success\/"] {
-      color: #7EC99A;
-    }
-
-    html.dark [class*="text-success"] {
-      color: #6DBF8A !important;
-    }
+    @keyframes __spin { to { transform: rotate(360deg); } }
   </style>
-
-
 </head>
 
 <body>
-  <div id="root"></div>
+  <div id="root">
+    <!-- Initial loader (يُستبدل عند تشغيل React) -->
+    <div class="__initial-loader">
+      <div class="__initial-spinner"></div>
+    </div>
+  </div>
   <script type="module" src="/src/main.tsx"></script>
-  <script>
-    window.addEventListener('load', () => {
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.getRegistrations().then(registrations => {
-          registrations.forEach(reg => reg.unregister());
-        });
-      }
-    });
-  </script>
 </body>
 
 </html>

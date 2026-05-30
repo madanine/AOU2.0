@@ -3,7 +3,6 @@ import React, { useMemo, useState } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { Calendar, Loader2, Clock, User, FileText } from 'lucide-react';
-import jsPDF from 'jspdf';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // WHY CANVAS 2D INSTEAD OF html2canvas:
@@ -12,7 +11,7 @@ import jsPDF from 'jspdf';
 // with ctx.direction = 'rtl' uses the native browser shaper → correct Arabic.
 // ─────────────────────────────────────────────────────────────────────────────
 
-interface Row { day: string; code: string; subject: string; time: string; notes: string; doctor: string; }
+interface Row { day: string; subject: string; time: string; notes: string; doctor: string; }
 
 // ── Draw everything onto a canvas and return it ──────────────────────────────
 async function drawTimetable(p: {
@@ -168,11 +167,10 @@ async function drawTimetable(p: {
     // Day column
     text(row.day, CX.day.cx, mid, F(800, 13), DARK, 'center', dir);
 
-    // Subject column — code / subject / doctor
+    // Subject column — subject / doctor
     const sR = p.isRtl ? CX.subject.r - 8 : CX.subject.l + 8;
     const sAlign: CanvasTextAlign = p.isRtl ? 'right' : 'left';
     const subW = CX.subject.r - CX.subject.l - 16;
-    text(row.code, sR, mid - 22, F(700, 9), GOLD, sAlign, 'ltr');
     wrapText(row.subject, sR, mid - 4, subW, 16, F(900, 13), DARK, sAlign, dir);
     wrapText(row.doctor, sR, mid + 16, subW, 14, F(600, 11), MUTED, sAlign, dir);
 
@@ -234,7 +232,6 @@ const StudentTimetable: React.FC = () => {
       })
       .map(course => ({
         day: t.days[course.day as keyof typeof t.days],
-        code: course.code,
         subject: translate(course, 'title'),
         // Format time as single line: "10:00 – 12:00"
         time: (course.time || '').replace(/\s*[-–]\s*/g, ' – ').trim(),
@@ -243,13 +240,14 @@ const StudentTimetable: React.FC = () => {
       }));
   }, [user?.id, settings.activeSemesterId, t, translate]);
 
-  const printDate = new Date().toLocaleDateString('ar-SA', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const printDate = new Date().toLocaleDateString(isRtl ? 'ar-SA' : 'en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
   const logoSrc = settings.branding.logo || settings.branding.logoBase64 || null;
 
   const handleExportPDF = async () => {
     if (isExporting || scheduleRows.length === 0) return;
     setIsExporting(true);
     try {
+      const { default: jsPDF } = await import('jspdf');
       const canvas = await drawTimetable({
         rows: scheduleRows, fullName: user?.fullName || '',
         universityId: user?.universityId || '', printDate, isRtl, logoSrc,
@@ -325,7 +323,6 @@ const StudentTimetable: React.FC = () => {
                       <tr key={i} className={`transition-colors hover:bg-primary/5 ${i % 2 === 0 ? '' : 'bg-surface/20 dark:bg-white/[0.02]'}`} style={{ borderBottom: '1px solid rgba(212,175,55,0.12)' }}>
                         <td className="px-5 py-5 text-center"><span className="font-black text-sm text-text-primary">{row.day}</span></td>
                         <td className="px-5 py-5" dir={isRtl ? 'rtl' : 'ltr'}>
-                          <div className="text-[11px] font-bold text-primary/70 tracking-widest uppercase mb-0.5">{row.code}</div>
                           <div className="font-black text-base text-text-primary leading-snug">{row.subject}</div>
                           <div className="flex items-center gap-1.5 mt-1"><User size={11} className="text-text-secondary opacity-60 shrink-0" /><span className="text-xs font-semibold text-text-secondary">{row.doctor}</span></div>
                         </td>
@@ -359,7 +356,6 @@ const StudentTimetable: React.FC = () => {
                         <span className="inline-flex items-center gap-1 text-[11px] font-black text-primary bg-primary/10 px-2.5 py-1 rounded-full border border-primary/20 shrink-0 whitespace-nowrap"><Clock size={10} />{row.time}</span>
                       </div>
                       <div dir={isRtl ? 'rtl' : 'ltr'}>
-                        <div className="text-[10px] font-bold text-primary/60 tracking-widest uppercase mb-0.5">{row.code}</div>
                         <div className="font-black text-base text-text-primary leading-tight">{row.subject}</div>
                         <div className="flex items-center gap-1.5 mt-1.5"><User size={11} className="text-text-secondary opacity-50 shrink-0" /><span className="text-xs font-semibold text-text-secondary">{row.doctor}</span></div>
                       </div>
@@ -376,7 +372,7 @@ const StudentTimetable: React.FC = () => {
               <p className="text-sm font-semibold text-text-secondary max-w-xs mx-auto">{isRtl ? 'لم تقم بتسجيل أي مواد بعد لهذا الفصل الدراسي' : "You haven't registered for any courses this semester yet."}</p>
             </div>
           )}
-          {scheduleRows.length > 0 && <div className="mt-10 pt-6 border-t border-border/30 flex items-center justify-end"><p className="text-xs font-bold text-text-secondary opacity-70">{`طُبع في: ${printDate}`}</p></div>}
+          {scheduleRows.length > 0 && <div className="mt-10 pt-6 border-t border-border/30 flex items-center justify-end"><p className="text-xs font-bold text-text-secondary opacity-70">{isRtl ? `طُبع في: ${printDate}` : `Printed: ${printDate}`}</p></div>}
         </div>
       </div>
     </div>

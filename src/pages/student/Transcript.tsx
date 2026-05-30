@@ -4,8 +4,6 @@ import { useApp } from '@/App';
 import { supabaseService } from '@/lib/supabaseService';
 import { SemesterTranscript } from '@/types';
 import { Loader2, Download, GraduationCap, X } from 'lucide-react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CAIRO — loaded via FontFace API (synchronous & guaranteed before html2canvas)
@@ -355,6 +353,11 @@ const StudentTranscript: React.FC = () => {
         if (!el) return;
         setExporting(true);
         try {
+            // Lazy-load PDF libs only when user clicks Export — saves ~600KB from initial bundle
+            const [{ default: jsPDF }, { default: html2canvas }] = await Promise.all([
+                import('jspdf'),
+                import('html2canvas')
+            ]);
             // 1. Wait for Cairo to load into document.fonts
             await loadCairo();
             await document.fonts.ready;

@@ -1,16 +1,29 @@
-﻿import React, { useState } from 'react';
+﻿import React, { useState, useMemo } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
-import { Filter, Calendar, BookOpen, User as UserIcon, Download, Plus, X, Save, AlertCircle, Trash2, CheckCircle, Search } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { Filter, Calendar, BookOpen, User as UserIcon, Download, Plus, X, Save, AlertCircle, Trash2, CheckCircle, Search, Check } from 'lucide-react';
 import { Enrollment, User, Course } from '@/types';
 import SemesterControls from '@/components/admin/SemesterControls';
+import { compareArabicNames } from '@/lib/sortUtils';
+import { logAudit } from '@/lib/auditLog';
 
 const AdminEnrollments: React.FC = () => {
-  const { t, lang, settings, translate } = useApp();
+  const { user, t, lang, settings, translate } = useApp();
   const [enrollments, setEnrollments] = useState<Enrollment[]>(storage.getEnrollments());
-  const students = storage.getUsers().filter(u => u.role === 'student');
+  // ✅ AOU 2.0: الترتيب الأبجدي default لكل قوائم الطلاب
+  const students = useMemo(
+    () => storage.getUsers()
+      .filter(u => u.role === 'student')
+      .sort((a, b) => compareArabicNames(a.fullName, b.fullName)),
+    []
+  );
   const courses = storage.getCourses();
+
+  // ✅ AOU 2.0: بحث الطلاب في Modal الإضافة
+  const [studentSearch, setStudentSearch] = useState('');
+  const [showStudentDropdown, setShowStudentDropdown] = useState(false);
+  const [courseSearch, setCourseSearch] = useState('');
+  const [showCourseDropdown, setShowCourseDropdown] = useState(false);
 
   const [filterMode, setFilterMode] = useState<'all' | 'course' | 'student'>('all');
   const [courseFilter, setCourseFilter] = useState('');
@@ -21,6 +34,7 @@ const AdminEnrollments: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newEnrollment, setNewEnrollment] = useState({ studentId: '', courseId: '' });
   const [error, setError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string>('');
   const [showToast, setShowToast] = useState(false);
 
   React.useEffect(() => {
@@ -74,10 +88,11 @@ const AdminEnrollments: React.FC = () => {
 
     // RULE 2: Previous semesters check
     const targetCourse = courses.find(c => c.id === courseId);
+    const normTitle = (s?: string) => (s || '').trim().toLowerCase();
     const alreadyTaken = enrollments.some(e =>
       e.studentId === studentId &&
       (e.semesterId || 'sem-default') !== activeSemId &&
-      courses.find(c => c.id === e.courseId)?.code === targetCourse?.code
+      normTitle(courses.find(c => c.id === e.courseId)?.title) === normTitle(targetCourse?.title)
     );
 
     if (alreadyTaken) {
@@ -86,7 +101,7 @@ const AdminEnrollments: React.FC = () => {
     }
 
     const enrollment: Enrollment = {
-      id: Math.random().toString(36).substring(7),
+      id: crypto.randomUUID(),
       studentId,
       courseId,
       enrolledAt: new Date().toISOString(),
@@ -94,10 +109,16 @@ const AdminEnrollments: React.FC = () => {
     };
 
     const next = [...enrollments, enrollment];
-    storage.setEnrollments(next);
+    // ✅ saveEnrollment يُرسل صفّاً واحداً فقط؛ setEnrollments كان يعيد upsert لكل التسجيلات في كل إضافة.
+    storage.saveEnrollment(enrollment).catch(err => console.error('Save enrollment failed:', err));
     setEnrollments(next);
     setIsModalOpen(false);
     setNewEnrollment({ studentId: '', courseId: '' });
+    setStudentSearch('');
+    setCourseSearch('');
+    const student = students.find(s => s.id === studentId);
+    const course = courses.find(c => c.id === courseId);
+    if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'enroll_student', targetType: 'enrollment', targetId: enrollment.id, details: { studentName: student?.fullName, courseName: course?.title } });
 
     setShowToast(true);
     setTimeout(() => setShowToast(false), 3000);
@@ -106,11 +127,15 @@ const AdminEnrollments: React.FC = () => {
   const handleDelete = async (id: string) => {
     if (confirm(lang === 'AR' ? 'هل أنت متأكد من حذف هذا التسجيل؟' : 'Are you sure you want to delete this enrollment?')) {
       try {
+        const enrollment = enrollments.find(e => e.id === id);
+        const student = students.find(s => s.id === enrollment?.studentId);
+        const course = courses.find(c => c.id === enrollment?.courseId);
         const remaining = await storage.deleteEnrollment(id);
         setEnrollments(remaining);
+        if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'unenroll_student', targetType: 'enrollment', targetId: id, details: { studentName: student?.fullName, courseName: course?.title } });
       } catch (err) {
         console.error('Delete failed:', err);
-        alert(lang === 'AR' ? 'فشل حذف التسجيل' : 'Failed to delete enrollment');
+        setDeleteError(lang === 'AR' ? 'فشل حذف التسجيل' : 'Failed to delete enrollment');
       }
     }
   };
@@ -119,7 +144,8 @@ const AdminEnrollments: React.FC = () => {
     return t.majorList[major as keyof typeof t.majorList] || major;
   };
 
-  const exportEnrollments = () => {
+  const exportEnrollments = async () => {
+    const XLSX = await import('xlsx');
     const isAR = lang === 'AR';
     const data = filtered.map(e => {
       const s = students.find(stu => stu.id === e.studentId);
@@ -128,7 +154,6 @@ const AdminEnrollments: React.FC = () => {
         [isAR ? 'الرقم الجامعي' : 'University ID']: s?.universityId || '',
         [isAR ? 'اسم الطالب' : 'Student Name']: s?.fullName || '',
         [isAR ? 'التخصص' : 'Major']: s?.major ? getMajorLabel(s.major) : '',
-        [isAR ? 'رمز المادة' : 'Course Code']: c?.code || '',
         [isAR ? 'اسم المادة' : 'Course Title']: c ? translate(c, 'title') : '',
         [isAR ? 'تاريخ التسجيل' : 'Enrolled Date']: new Date(e.enrolledAt).toLocaleDateString()
       };
@@ -145,6 +170,13 @@ const AdminEnrollments: React.FC = () => {
         <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[300] bg-success text-white px-6 py-3 rounded-2xl shadow-premium flex items-center gap-2 animate-in slide-in-from-top-4">
           <CheckCircle size={18} />
           <span className="font-black text-xs uppercase tracking-widest">{lang === 'AR' ? 'تمت الإضافة بنجاح' : 'Added Successfully'}</span>
+        </div>
+      )}
+      {deleteError && (
+        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[300] bg-red-500 text-white px-6 py-3 rounded-2xl shadow-lg flex items-center gap-2 animate-in slide-in-from-top-4">
+          <AlertCircle size={18} />
+          <span className="font-black text-xs">{deleteError}</span>
+          <button onClick={() => setDeleteError('')} className="ml-2 opacity-70 hover:opacity-100"><X size={14} /></button>
         </div>
       )}
 
@@ -182,7 +214,7 @@ const AdminEnrollments: React.FC = () => {
         {filterMode === 'course' && (
           <select value={courseFilter} onChange={e => { setCourseFilter(e.target.value); setCurrentPage(1); }} className="w-full md:w-auto md:flex-1 px-4 py-2.5 bg-surface border border-border rounded-xl outline-none font-bold text-xs uppercase tracking-widest text-text-primary focus:ring-2 focus:ring-primary transition-all appearance-none cursor-pointer">
             <option value="">{lang === 'AR' ? 'جميع المواد' : 'All Courses'}</option>
-            {courses.filter(c => !settings.activeSemesterId || c.semesterId === settings.activeSemesterId).map(c => <option key={c.id} value={c.id}>{c.code} - {translate(c, 'title')}</option>)}
+            {courses.filter(c => !settings.activeSemesterId || c.semesterId === settings.activeSemesterId).map(c => <option key={c.id} value={c.id}>{translate(c, 'title')}</option>)}
           </select>
         )}
 
@@ -216,7 +248,6 @@ const AdminEnrollments: React.FC = () => {
                   <td className="px-6 py-4">
                     <div className="flex flex-col">
                       <span className="font-bold text-text-primary">{translate(course, 'title')}</span>
-                      <span className="text-[10px] font-black text-primary uppercase tracking-widest mt-0.5">{course?.code}</span>
                     </div>
                   </td>
                   <td className="px-6 py-4 text-xs font-bold text-text-secondary">
@@ -265,7 +296,7 @@ const AdminEnrollments: React.FC = () => {
           <div className="bg-card w-full max-w-md rounded-[2.5rem] border border-border shadow-2xl overflow-hidden flex flex-col max-h-[90vh] animate-in zoom-in-95 duration-200">
             <div className="p-6 md:p-8 border-b border-border flex justify-between items-center bg-surface">
               <h2 className="text-xl font-black text-text-primary">{lang === 'AR' ? 'إضافة تسجيل جديد' : 'Add New Enrollment'}</h2>
-              <button onClick={() => setIsModalOpen(false)} className="text-text-secondary hover:text-red-500 transition-colors"><X size={24} /></button>
+              <button onClick={() => { setIsModalOpen(false); setStudentSearch(''); setCourseSearch(''); setNewEnrollment({ studentId: '', courseId: '' }); }} className="text-text-secondary hover:text-red-500 transition-colors"><X size={24} /></button>
             </div>
 
             <form onSubmit={handleAddEnrollment} className="p-6 md:p-8 space-y-6 overflow-y-auto custom-scrollbar flex-1">
@@ -277,26 +308,175 @@ const AdminEnrollments: React.FC = () => {
               )}
 
               <div className="space-y-5">
-                <div className="space-y-1.5">
+                {/* ✅ AOU 2.0: Searchable student dropdown */}
+                <div className="space-y-1.5 relative">
                   <label className="text-[10px] font-black uppercase tracking-widest ml-1 text-text-secondary">{t.students}</label>
                   <div className="relative">
-                    <UserIcon className="absolute left-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" size={16} />
-                    <select required value={newEnrollment.studentId} onChange={e => setNewEnrollment({ ...newEnrollment, studentId: e.target.value })} className="w-full pl-10 pr-4 py-3 bg-surface border border-border rounded-xl outline-none font-bold text-xs text-text-primary focus:ring-2 focus:ring-primary transition-all appearance-none cursor-pointer">
-                      <option value="">{lang === 'AR' ? 'اختر الطالب' : 'Select Student'}</option>
-                      {students.map(s => <option key={s.id} value={s.id}>{s.universityId} - {s.fullName}</option>)}
-                    </select>
+                    {(() => {
+                      const selectedStudent = students.find(s => s.id === newEnrollment.studentId);
+                      // عند اختيار طالب، اعرض اسمه. عند البحث، اعرض الـ search term.
+                      const inputValue = showStudentDropdown
+                        ? studentSearch
+                        : (selectedStudent ? `${selectedStudent.universityId} - ${selectedStudent.fullName}` : '');
+                      return (
+                        <>
+                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" size={16} />
+                          <input
+                            type="text"
+                            placeholder={lang === 'AR' ? 'ابحث باسم الطالب أو الرقم الجامعي...' : 'Search by name or university ID...'}
+                            value={inputValue}
+                            onChange={(e) => {
+                              setStudentSearch(e.target.value);
+                              setShowStudentDropdown(true);
+                              if (!e.target.value) setNewEnrollment({ ...newEnrollment, studentId: '' });
+                            }}
+                            onFocus={() => setShowStudentDropdown(true)}
+                            onBlur={() => setTimeout(() => setShowStudentDropdown(false), 200)}
+                            className="w-full pl-10 pr-10 py-3 bg-surface border border-border rounded-xl outline-none font-bold text-xs text-text-primary focus:ring-2 focus:ring-primary transition-all"
+                          />
+                          {newEnrollment.studentId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewEnrollment({ ...newEnrollment, studentId: '' });
+                                setStudentSearch('');
+                              }}
+                              className="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-red-500 transition-colors"
+                            >
+                              <X size={14} />
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
+                  {showStudentDropdown && (() => {
+                    const term = studentSearch.toLowerCase().trim();
+                    const matches = term
+                      ? students.filter(s =>
+                          s.fullName.toLowerCase().includes(term) ||
+                          s.universityId.toLowerCase().includes(term) ||
+                          (s.email || '').toLowerCase().includes(term))
+                      : students;
+                    return (
+                      <div className="absolute z-50 mt-1 w-full max-h-64 overflow-y-auto bg-card border border-border rounded-xl shadow-lg custom-scrollbar">
+                        {matches.length === 0 ? (
+                          <div className="px-4 py-3 text-xs text-text-secondary text-center font-bold">
+                            {lang === 'AR' ? 'لا توجد نتائج' : 'No results'}
+                          </div>
+                        ) : (
+                          matches.slice(0, 50).map(s => (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setNewEnrollment({ ...newEnrollment, studentId: s.id });
+                                setStudentSearch('');
+                                setShowStudentDropdown(false);
+                              }}
+                              className={`w-full px-4 py-2.5 text-left flex items-center justify-between gap-2 hover:bg-primary/5 transition-colors border-b border-border/50 last:border-b-0 ${
+                                newEnrollment.studentId === s.id ? 'bg-primary/10' : ''
+                              }`}
+                            >
+                              <div className="flex flex-col min-w-0 flex-1">
+                                <span className="font-bold text-text-primary text-xs truncate">{s.fullName}</span>
+                                <span className="text-[10px] font-mono text-text-secondary">{s.universityId}</span>
+                              </div>
+                              {newEnrollment.studentId === s.id && <Check size={14} className="text-primary shrink-0" />}
+                            </button>
+                          ))
+                        )}
+                        {matches.length > 50 && (
+                          <div className="px-4 py-2 text-[10px] text-text-secondary text-center font-bold bg-surface border-t border-border">
+                            {lang === 'AR' ? `${matches.length - 50} نتيجة إضافية — ابحث للتضييق` : `${matches.length - 50} more results — refine search`}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
-                <div className="space-y-1.5">
+                {/* ✅ AOU 2.0: Searchable course dropdown */}
+                <div className="space-y-1.5 relative">
                   <label className="text-[10px] font-black uppercase tracking-widest ml-1 text-text-secondary">{t.courses}</label>
                   <div className="relative">
-                    <BookOpen className="absolute left-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" size={16} />
-                    <select required value={newEnrollment.courseId} onChange={e => setNewEnrollment({ ...newEnrollment, courseId: e.target.value })} className="w-full pl-10 pr-4 py-3 bg-surface border border-border rounded-xl outline-none font-bold text-xs text-text-primary focus:ring-2 focus:ring-primary transition-all appearance-none cursor-pointer">
-                      <option value="">{lang === 'AR' ? 'اختر المادة' : 'Select Course'}</option>
-                      {courses.filter(c => !settings.activeSemesterId || c.semesterId === settings.activeSemesterId).map(c => <option key={c.id} value={c.id}>{c.code} - {translate(c, 'title')}</option>)}
-                    </select>
+                    {(() => {
+                      const availableCourses = courses.filter(c => !settings.activeSemesterId || c.semesterId === settings.activeSemesterId);
+                      const selectedCourse = availableCourses.find(c => c.id === newEnrollment.courseId);
+                      const inputValue = showCourseDropdown
+                        ? courseSearch
+                        : (selectedCourse ? translate(selectedCourse, 'title') : '');
+                      return (
+                        <>
+                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" size={16} />
+                          <input
+                            type="text"
+                            placeholder={lang === 'AR' ? 'ابحث باسم المادة...' : 'Search by course name...'}
+                            value={inputValue}
+                            onChange={(e) => {
+                              setCourseSearch(e.target.value);
+                              setShowCourseDropdown(true);
+                              if (!e.target.value) setNewEnrollment({ ...newEnrollment, courseId: '' });
+                            }}
+                            onFocus={() => setShowCourseDropdown(true)}
+                            onBlur={() => setTimeout(() => setShowCourseDropdown(false), 200)}
+                            className="w-full pl-10 pr-10 py-3 bg-surface border border-border rounded-xl outline-none font-bold text-xs text-text-primary focus:ring-2 focus:ring-primary transition-all"
+                          />
+                          {newEnrollment.courseId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewEnrollment({ ...newEnrollment, courseId: '' });
+                                setCourseSearch('');
+                              }}
+                              className="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-red-500 transition-colors"
+                            >
+                              <X size={14} />
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
+                  {showCourseDropdown && (() => {
+                    const availableCourses = courses.filter(c => !settings.activeSemesterId || c.semesterId === settings.activeSemesterId);
+                    const term = courseSearch.toLowerCase().trim();
+                    const matches = term
+                      ? availableCourses.filter(c =>
+                          translate(c, 'title').toLowerCase().includes(term))
+                      : availableCourses;
+                    return (
+                      <div className="absolute z-50 mt-1 w-full max-h-64 overflow-y-auto bg-card border border-border rounded-xl shadow-lg custom-scrollbar">
+                        {matches.length === 0 ? (
+                          <div className="px-4 py-3 text-xs text-text-secondary text-center font-bold">
+                            {lang === 'AR' ? 'لا توجد نتائج' : 'No results'}
+                          </div>
+                        ) : (
+                          matches.map(c => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setNewEnrollment({ ...newEnrollment, courseId: c.id });
+                                setCourseSearch('');
+                                setShowCourseDropdown(false);
+                              }}
+                              className={`w-full px-4 py-2.5 text-left flex items-center justify-between gap-2 hover:bg-primary/5 transition-colors border-b border-border/50 last:border-b-0 ${
+                                newEnrollment.courseId === c.id ? 'bg-primary/10' : ''
+                              }`}
+                            >
+                              <div className="flex flex-col min-w-0 flex-1">
+                                <span className="font-bold text-text-primary text-xs truncate">{translate(c, 'title')}</span>
+                              </div>
+                              {newEnrollment.courseId === c.id && <Check size={14} className="text-primary shrink-0" />}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 

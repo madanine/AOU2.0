@@ -99,9 +99,6 @@ const StudentAssignments: React.FC = () => {
                   <h3 className="font-black text-xl leading-tight" style={{ color: 'var(--text-primary)' }}>
                     {translate(item.course, 'title')}
                   </h3>
-                  <p className="text-[10px] font-black uppercase tracking-widest mt-1" style={{ color: 'var(--text-secondary)' }}>
-                    {item.course.code}
-                  </p>
                 </div>
               </div>
 

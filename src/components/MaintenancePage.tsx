@@ -1,5 +1,5 @@
 ﻿import React from 'react';
-import { Settings, Lock } from 'lucide-react';
+import { Settings } from 'lucide-react';
 import { SiteSettings, Language } from '@/types';
 import { TRANSLATIONS } from '@/lib/constants';
 
@@ -40,33 +40,25 @@ const MaintenancePage: React.FC<MaintenancePageProps> = ({ settings, lang }) => 
              <h1 className="text-3xl sm:text-4xl font-bold bg-gold-gradient bg-clip-text text-transparent pb-1">
                {isArabic ? "تحت الصيانة" : "Under Maintenance"}
              </h1>
-             <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
-               {!isArabic ? "تحت الصيانة" : "Under Maintenance"}
-             </h2>
           </div>
 
           <div className="h-px w-24 bg-gradient-to-r from-transparent via-[var(--border-color)] to-transparent" />
 
           <p className="text-[var(--text-secondary)] text-base sm:text-lg leading-relaxed max-w-md">
-             {isArabic ? "نعمل حالياً على التحقق من وتحديث المنصة لتقديم تجربة أفضل. نعتذر عن الإزعاج المؤقت." : 
-                         "We are currently performing system checks and upgrades to provide a better experience. We apologize for the temporary inconvenience."}
-          </p>
-
-          <p className="text-[var(--text-secondary)] text-base sm:text-lg leading-relaxed max-w-md font-medium">
-             {!isArabic ? "نعمل حالياً على التحقق من وتحديث المنصة لتقديم تجربة أفضل. نعتذر عن الإزعاج المؤقت." : 
-                         "We are currently performing system checks and upgrades to provide a better experience. We apologize for the temporary inconvenience."}
+             {isArabic
+               ? "نعمل حالياً على التحقق من وتحديث المنصة لتقديم تجربة أفضل. نعتذر عن الإزعاج المؤقت."
+               : "We are currently performing system checks and upgrades to provide a better experience. We apologize for the temporary inconvenience."}
           </p>
         </div>
 
       </div>
 
-      {/* Secret Admin Login Bypass */}
-      <a 
-        href="#/auth/login" 
-        className="fixed bottom-6 left-6 p-2 rounded-full text-[var(--text-secondary)] opacity-20 hover:opacity-100 hover:bg-[var(--card-bg)] transition-all"
-        title="Admin Login"
+      {/* Admin Login - visible but clean */}
+      <a
+        href="#/auth/login"
+        className="fixed bottom-6 left-6 text-xs font-bold text-[var(--text-secondary)] opacity-30 hover:opacity-80 transition-all"
       >
-        <Lock size={16} />
+        {isArabic ? 'دخول المسؤول' : 'Admin Login'}
       </a>
 
       <style>{`

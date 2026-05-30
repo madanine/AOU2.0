@@ -3,7 +3,8 @@ import { useApp } from '@/App';
 import { supabaseService } from '@/lib/supabaseService';
 import { Exam, ExamQuestion, ExamOption, ExamAttempt, ExamAnswer, ExamException, ExamQuestionType, Course, Semester, User } from '@/types';
 import { Plus, Trash2, Edit, Eye, CheckCircle, XCircle, Clock, Send, AlertTriangle, ChevronDown, ChevronUp, FileText, Users, Award, Loader2, Search, Copy, GripVertical, Download, Save } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { compareArabicNames } from '@/lib/sortUtils';
+import { logAudit } from '@/lib/auditLog';
 
 // Convert any date string (ISO/UTC) to local YYYY-MM-DDTHH:MM for datetime-local input
 const toLocalInput = (s?: string) => {
@@ -63,6 +64,58 @@ const computeAnswerMarks = (ans: ExamAnswer, q: ExamQuestion): number => {
         return totalCells > 0 ? Math.round((totalCorrect / totalCells) * q.marks) : 0;
     }
     return ans.awardedMarks || 0; // essay
+};
+
+// ✅ يحسب درجات كل المحاولات المسلّمة في العميل (نفس منطق computeAnswerMarks)
+//    ويُرجع مصفوفات جاهزة للتطبيق دفعة واحدة عبر RPC apply_exam_grades.
+const computeExamGrades = async (
+    _examId: string,
+    qs: ExamQuestion[],
+    atts: ExamAttempt[]
+): Promise<{
+    answerGrades: { id: string; awarded_marks: number; is_correct: boolean }[];
+    attemptScores: { id: string; total_score: number }[];
+}> => {
+    const answerGrades: { id: string; awarded_marks: number; is_correct: boolean }[] = [];
+    const attemptScores: { id: string; total_score: number }[] = [];
+    const submitted = atts.filter(a => a.isSubmitted);
+    for (const att of submitted) {
+        const ans = await supabaseService.getExamAnswers(att.id);
+        let total = 0;
+        for (const a of ans) {
+            const q = qs.find(x => x.id === a.questionId);
+            if (!q) continue;
+            const marks = computeAnswerMarks(a, q);
+            const isCorrect = q.type === 'essay' ? a.isCorrect : marks === q.marks && q.marks > 0;
+            answerGrades.push({ id: a.id, awarded_marks: marks, is_correct: !!isCorrect });
+            total += marks;
+        }
+        attemptScores.push({ id: att.id, total_score: total });
+    }
+    return { answerGrades, attemptScores };
+};
+
+// ✅ يطبّق الدرجات عبر RPC الدفعة الواحدة، ويرجع للطريقة القديمة (per-row)
+//    إن لم تكن الـ RPC مطبَّقة بعد على القاعدة (PGRST202 / not exist).
+const applyGradesWithFallback = async (
+    examId: string,
+    answerGrades: { id: string; awarded_marks: number; is_correct: boolean }[],
+    attemptScores: { id: string; total_score: number }[]
+): Promise<void> => {
+    try {
+        await supabaseService.applyExamGrades(examId, answerGrades, attemptScores);
+    } catch (e: any) {
+        const missingRpc = e?.code === 'PGRST202' ||
+            (typeof e?.message === 'string' && e.message.toLowerCase().includes('not exist'));
+        if (!missingRpc) throw e;
+        // Fallback: الطريقة القديمة صفًا صفًا
+        for (const g of answerGrades) {
+            await supabaseService.gradeExamAnswer(g.id, g.awarded_marks, g.is_correct);
+        }
+        for (const s of attemptScores) {
+            await supabaseService.updateAttemptScore(s.id, s.total_score);
+        }
+    }
 };
 
 type Tab = 'list' | 'builder' | 'attempts' | 'grade' | 'search';
@@ -211,7 +264,7 @@ const countryNames: Record<string, { ar: string; en: string }> = {
 };
 
 const AdminExams: React.FC = () => {
-    const { lang, t, settings } = useApp();
+    const { user, lang, t, settings } = useApp();
     const isAR = lang === 'AR';
     const activeSemesterId = settings.activeSemesterId;
 
@@ -273,7 +326,7 @@ const AdminExams: React.FC = () => {
             // courses from appearing in the dropdown (e.g. 'qw' from a different semester)
             setCourses(co.filter(c => !activeSemesterId || c.semesterId === activeSemesterId));
             setSemesters(se);
-            setStudents(st.filter(s => s.role === 'student'));
+            setStudents(st.filter(s => s.role === 'student').sort((a, b) => compareArabicNames(a.fullName, b.fullName)));
         } catch (e: any) { setError(e.message); }
         setLoading(false);
     }, [activeSemesterId]);
@@ -488,13 +541,9 @@ const AdminExams: React.FC = () => {
                 createdAt: examForm.createdAt || new Date().toISOString()
             } as Exam);
 
-            // Perf 12: Delete old questions for this exam in parallel then re-insert all
+            // ✅ AOU 2.0: حذف كل questions/options في query واحد (cascaded)
             if (examForm.id) {
-                const oldQs = await supabaseService.getExamQuestions(examForm.id);
-                await Promise.all(oldQs.map(async oq => {
-                    await supabaseService.deleteExamOptionsByQuestion(oq.id);
-                    await supabaseService.deleteExamQuestion(oq.id);
-                }));
+                await supabaseService.bulkDeleteExamQuestions(examForm.id);
             }
 
             // Insert all draft questions + options in batch
@@ -537,6 +586,7 @@ const AdminExams: React.FC = () => {
                 }
             }
 
+            if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: examForm.id ? 'edit_exam' : 'create_exam', targetType: 'exam', targetId: savedExam.id, details: { targetName: examForm.title } });
             await loadData();
             setTab('list');
             setDraftDirty(false);
@@ -550,13 +600,20 @@ const AdminExams: React.FC = () => {
         setConfirmModal({
             message: t.confirmDeleteExam,
             onConfirm: async () => {
-                try { await supabaseService.deleteExam(id); await loadData(); flash(isAR ? 'تم الحذف' : 'Deleted'); } catch (e: any) { setError(e.message); }
+                try {
+                    const exam = exams.find(e => e.id === id);
+                    await supabaseService.deleteExam(id); await loadData(); flash(isAR ? 'تم الحذف' : 'Deleted');
+                    if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'delete_exam', targetType: 'exam', targetId: id, details: { targetName: exam?.title } });
+                } catch (e: any) { setError(e.message); }
             }
         });
     };
 
     const togglePublish = async (exam: Exam) => {
-        try { await supabaseService.publishExam(exam.id, !exam.isPublished); await loadData(); } catch (e: any) { setError(e.message); }
+        try {
+            await supabaseService.publishExam(exam.id, !exam.isPublished); await loadData();
+            if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'publish_exam', targetType: 'exam', targetId: exam.id, details: { targetName: exam.title, published: !exam.isPublished } });
+        } catch (e: any) { setError(e.message); }
     };
 
     const releaseResults = async (examId: string) => {
@@ -567,20 +624,10 @@ const AdminExams: React.FC = () => {
                 try {
                     const qs = await supabaseService.getExamQuestions(examId);
                     const atts = await supabaseService.getExamAttempts(examId);
-                    for (const att of atts.filter(a => a.isSubmitted)) {
-                        const ans = await supabaseService.getExamAnswers(att.id);
-                        let total = 0;
-                        for (const a of ans) {
-                            const q = qs.find(x => x.id === a.questionId);
-                            if (!q) continue;
-                            const marks = computeAnswerMarks(a, q);
-                            const isCorrect = q.type === 'essay' ? a.isCorrect : marks === q.marks && q.marks > 0;
-                            await supabaseService.gradeExamAnswer(a.id, marks, !!isCorrect);
-                            total += marks;
-                        }
-                        await supabaseService.updateAttemptScore(att.id, total);
-                    }
+                    const { answerGrades, attemptScores } = await computeExamGrades(examId, qs, atts);
+                    await applyGradesWithFallback(examId, answerGrades, attemptScores);
                     await supabaseService.releaseExamResults(examId);
+                    if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'release_results', targetType: 'exam', targetId: examId });
                     await loadData();
                     flash(isAR ? 'تم إصدار النتائج' : 'Results released');
                 } catch (e: any) { setError(e.message); }
@@ -692,27 +739,14 @@ const AdminExams: React.FC = () => {
                 try {
                     const qs = await supabaseService.getExamQuestions(selectedExamId);
                     const atts = await supabaseService.getExamAttempts(selectedExamId);
-                    const submitted = atts.filter(a => a.isSubmitted);
-                    for (const att of submitted) {
-                        const ans = await supabaseService.getExamAnswers(att.id);
-                        let total = 0;
-                        for (const a of ans) {
-                            const q = qs.find(x => x.id === a.questionId);
-                            if (!q) continue;
-                            const marks = computeAnswerMarks(a, q);
-                            // Keep consistent with old autoGradeAll: isCorrect bool flag 
-                            const isCorrect = q.type === 'essay' ? a.isCorrect : marks === q.marks && q.marks > 0;
-                            await supabaseService.gradeExamAnswer(a.id, marks, !!isCorrect);
-                            total += marks;
-                        }
-                        await supabaseService.updateAttemptScore(att.id, total);
-                    }
+                    const { answerGrades, attemptScores } = await computeExamGrades(selectedExamId, qs, atts);
+                    await applyGradesWithFallback(selectedExamId, answerGrades, attemptScores);
                     // Reload attempts list so scores are reflected immediately in the table
                     const refreshed = await supabaseService.getExamAttempts(selectedExamId);
                     setAttempts(refreshed);
                     flash(isAR
-                        ? `تم احتساب درجات ${submitted.length} محاولة بنجاح`
-                        : `Auto-graded ${submitted.length} attempt(s) successfully`);
+                        ? `تم احتساب درجات ${attemptScores.length} محاولة بنجاح`
+                        : `Auto-graded ${attemptScores.length} attempt(s) successfully`);
                 } catch (e: any) { setError(e.message); }
                 setGradingAll(false);
             }
@@ -722,7 +756,8 @@ const AdminExams: React.FC = () => {
     // ================ EXPORT GRADES ================
     const exportExamGrades = async (exam: Exam) => {
         try {
-            const [atts, enrollments] = await Promise.all([
+            const [XLSX, atts, enrollments] = await Promise.all([
+                import('xlsx'),
                 supabaseService.getExamAttempts(exam.id),
                 supabaseService.getEnrollments()
             ]);
@@ -760,15 +795,22 @@ const AdminExams: React.FC = () => {
 
     const exportAllExams = async () => {
         try {
-            // Perf 10: Parallel requests
-            const [enrollments, allAttempts] = await Promise.all([
-                supabaseService.getEnrollments(),
-                Promise.all(exams.map(e => supabaseService.getExamAttempts(e.id)))
+            // ✅ AOU 2.0: RPC واحد بدل N+1 queries
+            //    قبل: 1 + N queries (getEnrollments + getExamAttempts لكل exam)
+            //    بعد: 1 RPC يجلب الكل في query واحد على السيرفر
+            const semesterId = exams[0]?.semesterId;
+            if (!semesterId) {
+                console.warn('No semester for exam export');
+                return;
+            }
+            const [XLSX, { enrollments, attempts: allAttempts }] = await Promise.all([
+                import('xlsx'),
+                supabaseService.getExamExportData(semesterId)
             ]);
 
             const wb = XLSX.utils.book_new();
-            exams.forEach((exam, index) => {
-                const atts = allAttempts[index] || [];
+            exams.forEach((exam) => {
+                const atts = allAttempts.filter(a => a.examId === exam.id);
                 const courseStudents = enrollments
                     .filter(e => e.courseId === exam.courseId && e.semesterId === exam.semesterId)
                     .map(e => e.studentId);

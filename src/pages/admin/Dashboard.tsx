@@ -1,14 +1,21 @@
-﻿import React, { useMemo, useState, useEffect } from 'react';
+﻿import React, { useMemo, useState, useEffect, lazy, Suspense } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { supabaseService } from '@/lib/supabaseService';
+import type { User } from '@/types';
 import { Link } from 'react-router-dom';
-import { Users, BookOpen, Library, CheckSquare, ShieldCheck, Settings, Lock, FileEdit, ClipboardList, GraduationCap, Calendar, BarChart as BarChartIcon, HardDrive, Activity, PieChart as PieChartIcon, TrendingUp } from 'lucide-react';
+import { Users, BookOpen, Library, CheckSquare, ShieldCheck, Settings, Lock, FileEdit, ClipboardList, GraduationCap, Calendar, BarChart as BarChartIcon, HardDrive, Activity } from 'lucide-react';
 import { StatCard } from '@/components/dashboard/StatCard';
-import { ChartBlock } from '@/components/dashboard/ChartBlock';
-import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend
-} from 'recharts';
+import AdminAlerts from '@/components/admin/AdminAlerts';
+
+// ✅ الرسوم البيانية (recharts ~107KB gzip) lazy — لا تُحمَّل إلا بعد رسم اللوحة
+const AdminDashboardCharts = lazy(() => import('@/components/dashboard/DashboardCharts').then(m => ({ default: m.AdminDashboardCharts })));
+const SupervisorDashboardCharts = lazy(() => import('@/components/dashboard/DashboardCharts').then(m => ({ default: m.SupervisorDashboardCharts })));
+
+// عنصر نائب بنفس ارتفاع الرسم حتى لا يقفز التخطيط أثناء التحميل
+const ChartFallback: React.FC = () => (
+  <div className="bg-card rounded-3xl border border-border shadow-sm p-6 h-[380px] animate-pulse" />
+);
 
 const AdminDashboard: React.FC = () => {
   const { user, t, lang, settings } = useApp();
@@ -48,13 +55,13 @@ const AdminDashboard: React.FC = () => {
         assignments: storage.getAssignments()
       });
     };
-    window.addEventListener('storage-update', handleUpdate);
-    return () => window.removeEventListener('storage-update', handleUpdate);
+    const unsubscribe = storage.subscribe(handleUpdate);
+    return () => unsubscribe();
   }, []);
 
   const isPrimaryAdmin = user?.universityId === 'aouadmin';
   const role = user?.role;
-  const perms = user?.permissions || {};
+  const perms: NonNullable<User['permissions']> = user?.permissions || {} as NonNullable<User['permissions']>;
   const fullAccess = user?.fullAccess !== false;
 
   const activeSemesterId = settings.activeSemesterId;
@@ -71,7 +78,7 @@ const AdminDashboard: React.FC = () => {
   const userDistributionData = [
     { name: lang === 'AR' ? 'الطلاب' : 'Students', value: students.length, color: '#C6A54A' }, // Primary Gold
     { name: lang === 'AR' ? 'المشرفين' : 'Supervisors', value: supervisors.length, color: '#3F6F4E' }, // Success Green
-    { name: lang === 'AR' ? 'المسؤولين' : 'Admins', value: admins.length, color: '#1F1F1F' } // Neutral
+    { name: lang === 'AR' ? 'المسؤولين' : 'Admins', value: admins.length, color: '#9CA3AF' } // Neutral (visible on light + dark)
   ].filter(d => d.value > 0);
 
   // Top 5 Enrollments per Course
@@ -180,6 +187,9 @@ const AdminDashboard: React.FC = () => {
   return (
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700 max-w-7xl mx-auto pb-10">
 
+      {/* ✅ تنبيهات الأدمن الذكية */}
+      <AdminAlerts />
+
       {/* Header & Filter Indicator */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-card p-8 rounded-3xl border border-border shadow-sm relative overflow-hidden">
         <div className="absolute right-0 top-0 w-64 h-64 bg-premium-radial blur-3xl -mr-20 -mt-20 pointer-events-none" />
@@ -211,84 +221,25 @@ const AdminDashboard: React.FC = () => {
 
       {/* Admin Analytics Section */}
       {role === 'admin' && (isPrimaryAdmin || fullAccess) && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 animate-in fade-in slide-in-from-bottom-8 duration-700 delay-200 fill-mode-both">
-          {/* User Distribution Pie Chart */}
-          <ChartBlock
-            title={lang === 'AR' ? 'توزيع المستخدمين' : 'User Distribution'}
-            subtitle={lang === 'AR' ? 'الطلاب، المشرفين، والمسؤولين' : 'Students, Supervisors, and Admins'}
-            icon={PieChartIcon}
-            isLoading={loading}
-            isEmpty={userDistributionData.length === 0}
-          >
-            <PieChart>
-              <Pie
-                data={userDistributionData}
-                cx="50%"
-                cy="50%"
-                innerRadius={60}
-                outerRadius={100}
-                paddingAngle={5}
-                dataKey="value"
-                stroke="none"
-              >
-                {userDistributionData.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={entry.color} />
-                ))}
-              </Pie>
-              <Tooltip
-                contentStyle={{ borderRadius: '16px', border: '1px solid var(--border-color)', backgroundColor: 'var(--card-bg)', color: 'var(--text-primary)', boxShadow: 'var(--premium-shadow)' }}
-                itemStyle={{ fontWeight: 'bold' }}
-              />
-              <Legend verticalAlign="bottom" height={36} iconType="circle" wrapperStyle={{ color: 'var(--text-secondary)' }} />
-            </PieChart>
-          </ChartBlock>
-
-          {/* Enrollments Bar Chart */}
-          <ChartBlock
-            title={lang === 'AR' ? 'أعلى المواد تسجيلاً' : 'Top Enrolled Courses'}
-            subtitle={lang === 'AR' ? 'بناءً على الفصل الدراسي الحالي' : 'Based on currently active semester'}
-            icon={TrendingUp}
-            isLoading={loading}
-            isEmpty={enrollmentsByCourse.length === 0}
-            emptyMessage={lang === 'AR' ? 'لا توجد تسجيلات' : 'No enrollments found'}
-          >
-            <BarChart data={enrollmentsByCourse} margin={{ top: 20, right: 30, left: 0, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-color)" />
-              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 12, fill: 'var(--text-secondary)' }} />
-              <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: 'var(--text-secondary)' }} />
-              <Tooltip
-                cursor={{ fill: 'var(--surface-bg)' }}
-                contentStyle={{ borderRadius: '16px', border: '1px solid var(--border-color)', backgroundColor: 'var(--card-bg)', color: 'var(--text-primary)', boxShadow: 'var(--premium-shadow)' }}
-              />
-              <Bar dataKey="students" fill="var(--primary)" radius={[6, 6, 0, 0]} name={lang === 'AR' ? 'الطلاب' : 'Students'} barSize={40} />
-            </BarChart>
-          </ChartBlock>
-        </div>
+        <Suspense fallback={<div className="grid grid-cols-1 lg:grid-cols-2 gap-8"><ChartFallback /><ChartFallback /></div>}>
+          <AdminDashboardCharts
+            lang={lang}
+            loading={loading}
+            userDistributionData={userDistributionData}
+            enrollmentsByCourse={enrollmentsByCourse}
+          />
+        </Suspense>
       )}
 
       {/* Supervisor Analytics Section */}
       {role === 'supervisor' && (
-        <div className="grid grid-cols-1 gap-8 animate-in fade-in slide-in-from-bottom-8 duration-700 delay-200 fill-mode-both">
-          <ChartBlock
-            title={lang === 'AR' ? 'الواجبات حسب المادة' : 'Assignments per Course'}
-            subtitle={lang === 'AR' ? 'مقارنة لعدد الواجبات' : 'Comparing assignment counts'}
-            icon={Activity}
-            isLoading={loading}
-            isEmpty={supervisorAssignmentsData.length === 0}
-            emptyMessage={lang === 'AR' ? 'لا توجد بيانات ليتم عرضها' : 'No chart data available'}
-          >
-            <BarChart data={supervisorAssignmentsData} margin={{ top: 20, right: 30, left: 0, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-color)" />
-              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 12, fill: 'var(--text-secondary)' }} />
-              <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: 'var(--text-secondary)' }} />
-              <Tooltip
-                cursor={{ fill: 'var(--surface-bg)' }}
-                contentStyle={{ borderRadius: '16px', border: '1px solid var(--border-color)', backgroundColor: 'var(--card-bg)', color: 'var(--text-primary)', boxShadow: 'var(--premium-shadow)' }}
-              />
-              <Bar dataKey="assignments" fill="var(--primary)" radius={[6, 6, 0, 0]} name={lang === 'AR' ? 'الواجبات' : 'Assignments'} barSize={40} />
-            </BarChart>
-          </ChartBlock>
-        </div>
+        <Suspense fallback={<ChartFallback />}>
+          <SupervisorDashboardCharts
+            lang={lang}
+            loading={loading}
+            supervisorAssignmentsData={supervisorAssignmentsData}
+          />
+        </Suspense>
       )}
 
       {/* Quick Access Links */}

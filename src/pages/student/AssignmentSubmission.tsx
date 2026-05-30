@@ -35,7 +35,7 @@ const StudentAssignmentSubmission: React.FC = () => {
   const [draftSaved, setDraftSaved] = useState(false);
 
   // File validation constants
-  const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+  const MAX_FILE_BYTES = 5 * 1024 * 1024; // ✅ AOU 2.0+: 5MB (تخفيف ضغط Storage مع 200+ طالب)
   const ALLOWED_TYPES = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip', 'application/x-zip-compressed'];
   const ALLOWED_EXTS = ['.pdf', '.docx', '.zip'];
 
@@ -135,8 +135,8 @@ const StudentAssignmentSubmission: React.FC = () => {
     if (f.size > MAX_FILE_BYTES) {
       setUploadError(
         lang === 'AR'
-          ? 'حجم الملف يتجاوز الحد المسموح (10 ميغابايت).'
-          : 'File size exceeds the maximum allowed limit (10MB).'
+          ? 'حجم الملف يتجاوز الحد المسموح (5 ميغابايت).'
+          : 'File size exceeds the maximum allowed limit (5MB).'
       );
       e.target.value = '';
       return;
@@ -145,6 +145,22 @@ const StudentAssignmentSubmission: React.FC = () => {
     // Instead of Base64, we store the actual File object for Storage Bucket upload
     setFile({ name: f.name, data: f });
   };
+
+  // Safety net: إذا علق الـ isSubmitting أكثر من 90 ثانية (شبكة بطيئة على Android) أعد تعيينه
+  useEffect(() => {
+    if (!isSubmitting) return;
+    const t = setTimeout(() => {
+      setIsSubmitting(false);
+      setUploadError(lang === 'AR'
+        ? 'انتهت المهلة — تحقق من اتصالك وأعد الضغط على إرسال'
+        : 'Timed out — check your connection and try submitting again');
+    }, 90_000);
+    return () => clearTimeout(t);
+  }, [isSubmitting, lang]);
+
+  // إزالة الإجابات الصحيحة من الأسئلة المعروضة للطالب (أمان)
+  const sanitizeQuestionsForDisplay = (questions: any[] = []) =>
+    questions.map(q => ({ ...q, correctAnswer: undefined }));
 
   const calculateAutoGrade = (assignment: Assignment, submittedAnswers: string[]) => {
     let score = 0;
@@ -210,7 +226,6 @@ const StudentAssignmentSubmission: React.FC = () => {
     // أي خطأ JWT حقيقي سيظهر من upsertSubmission ويُعالَج في catch أدناه.
 
     try {
-        const calculatedGrade = calculateAutoGrade(selectedAssignment, answers);
         let storageUrl: string | undefined = undefined;
 
         // ✅ رفع الملف مع timeout مستقل 60 ثانية
@@ -234,36 +249,29 @@ const StudentAssignmentSubmission: React.FC = () => {
             }
         }
 
-        const submission: Submission = {
-            id: submissionId,
-            assignmentId: selectedAssignment.id,
-            studentId: user.id,
-            courseId: courseId!,
-            submittedAt: new Date().toISOString(),
-            answers,
-            fileUrl: storageUrl,
-            fileBase64: undefined,
-            fileName: file?.name,
-            grade: calculatedGrade
-        };
-
-        // ✅ طبقة 4: تحقق من DB بعد db_timeout — قد يكون التسليم نجح فعلاً
+        // ✅ AOU 2.0: السيرفر يحسب الدرجة ويُخزّن submission في عملية atomic واحدة
+        //    لا يصل correctAnswer للعميل أبداً — منع غش تام
+        let result: { submission_id: string; grade: string | null; auto_count: number; has_manual: boolean };
         try {
-            await supabaseService.upsertSubmission(submission);
+            result = await supabaseService.submitAssignmentWithAutograde({
+                assignmentId: selectedAssignment.id,
+                courseId: courseId!,
+                answers,
+                fileName: file?.name,
+                fileUrl: storageUrl
+            });
         } catch (dbErr: any) {
-            if (dbErr?.message === 'db_timeout') {
-                try {
-                    const { data: existing } = await supabase
-                        .from('submissions').select('id').eq('id', submissionId).maybeSingle();
-                    if (existing?.id) {
-                        clearDraft(user.id, selectedAssignment.id);
-                        setIsSubmitting(false);
-                        setSuccess(true);
-                        loadData().catch(() => {});
-                        setTimeout(() => { setSuccess(false); setSelectedAssignment(null); }, 2000);
-                        return;
-                    }
-                } catch { /* تجاهل — أظهر الخطأ الأصلي */ }
+            // إذا انتهت deadline، نعرض رسالة واضحة
+            const msg = dbErr?.message || '';
+            if (msg.includes('deadline')) {
+                setUploadError(lang === 'AR' ? 'انتهى وقت التسليم' : 'Submission deadline passed');
+                setIsSubmitting(false);
+                return;
+            }
+            if (msg.includes('not yet started')) {
+                setUploadError(lang === 'AR' ? 'لم يبدأ وقت التسليم بعد' : 'Submission not yet open');
+                setIsSubmitting(false);
+                return;
             }
             throw dbErr;
         }
@@ -274,7 +282,7 @@ const StudentAssignmentSubmission: React.FC = () => {
         loadData().catch(() => {});
         setTimeout(() => {
             setSuccess(false);
-            if (calculatedGrade && selectedAssignment.showResults) { /* ابق لعرض النتائج */ }
+            if (result.grade && selectedAssignment.showResults) { /* ابق لعرض النتائج */ }
             else { setSelectedAssignment(null); }
         }, 2000);
 
@@ -297,7 +305,7 @@ const StudentAssignmentSubmission: React.FC = () => {
                 ? 'تعذّر الوصول للخادم — إجاباتك محفوظة، تحقق من الاتصال وأعد المحاولة'
                 : 'Could not reach server — your answers are saved, check connection and retry';
         } else if (msg.includes('upload_timeout') || msg.includes('413') || msg.includes('storage')) {
-            userMsg = lang === 'AR' ? 'حجم الملف يتجاوز الحد المسموح (10 ميغابايت)' : 'File size exceeds the limit (10MB)';
+            userMsg = lang === 'AR' ? 'حجم الملف يتجاوز الحد المسموح (5 ميغابايت)' : 'File size exceeds the limit (5MB)';
         } else if (msg) {
             userMsg = msg;
         } else {
@@ -331,7 +339,6 @@ const StudentAssignmentSubmission: React.FC = () => {
         </button>
         <div className="text-right">
           <h1 className="text-2xl font-black leading-tight" style={{ color: 'var(--text-primary)' }}>{translate(course, 'title')}</h1>
-          <p className="text-[10px] font-black uppercase tracking-widest" style={{ color: 'var(--text-secondary)' }}>{course.code}</p>
         </div>
       </div>
 
@@ -502,7 +509,7 @@ const StudentAssignmentSubmission: React.FC = () => {
                             }
 
                             return (
-                                <div key={q.id} className={`p-6 rounded-3xl border ${isAutoGraded ? (isCorrect ? 'bg-success/10/30 border-success/20' : 'bg-red-500/10/30 border-red-500/20') : 'bg-card border-border'}`}>
+                                <div key={q.id} className={`p-6 rounded-3xl border ${isAutoGraded ? (isCorrect ? 'bg-success/10 border-success/20' : 'bg-red-500/10 border-red-500/20') : 'bg-card border-border'}`}>
                                     <div className="flex gap-4">
                                         <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black flex-shrink-0 text-sm ${isAutoGraded ? (isCorrect ? 'bg-success text-white' : 'bg-red-500 text-white') : 'bg-surface text-text-secondary border border-border'}`}>
                                             {idx + 1}
@@ -608,7 +615,7 @@ const StudentAssignmentSubmission: React.FC = () => {
 
                     <div className="space-y-6">
                         {/* Legacy support mapping or modern mixed questions */}
-                        {selectedAssignment.questions?.map((q, idx) => {
+                        {sanitizeQuestionsForDisplay(selectedAssignment.questions).map((q, idx) => {
                             const qType = q.type || selectedAssignment.type;
 
                             return (
@@ -691,7 +698,7 @@ const StudentAssignmentSubmission: React.FC = () => {
                             </div>
                             <div className="text-center z-0 relative">
                                 <p className="text-sm font-black uppercase tracking-widest" style={{ color: 'var(--text-primary)' }}>{file ? file.name : t.fileUpload}</p>
-                                <p className="text-xs font-bold mt-1" style={{ color: 'var(--text-secondary)' }}>PDF, DOCX, ZIP (Max 10MB)</p>
+                                <p className="text-xs font-bold mt-1" style={{ color: 'var(--text-secondary)' }}>PDF, DOCX, ZIP (Max 5MB)</p>
                             </div>
                         </div>
                     )}

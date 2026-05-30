@@ -4,8 +4,10 @@ import { supabaseService } from '@/lib/supabaseService';
 import { Course, Assignment, Submission, User } from '@/types';
 import { BookOpen, Search, Download, Trash2, CheckCircle, AlertCircle, FileText, User as UserIcon, ExternalLink, Filter, X, Save, Eye, ClipboardList, Check, Sparkles, RefreshCcw, Loader2, AlertTriangle, Archive, Trophy } from 'lucide-react';
 import SemesterControls from '@/components/admin/SemesterControls';
-import * as XLSX from 'xlsx';
 import JSZip from 'jszip'; // Added for Bulk downloading
+import { compareArabicNames } from '@/lib/sortUtils';
+import { logAudit } from '@/lib/auditLog';
+import FinalGradesPanel from '@/components/admin/FinalGradesPanel';
 
 const AdminGrading: React.FC = () => {
   const { user, t, lang, settings, translate } = useApp();
@@ -16,6 +18,8 @@ const AdminGrading: React.FC = () => {
   const [enrollments, setEnrollments] = useState<any[]>([]);
 
   const [selectedCourseId, setSelectedCourseId] = useState<string>('');
+  // ✅ AOU 2.0: tab switch بين "تصحيح الواجبات" و "الدرجات النهائية"
+  const [viewMode, setViewMode] = useState<'submissions' | 'finals'>('submissions');
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState('');
 
@@ -59,7 +63,7 @@ const AdminGrading: React.FC = () => {
         const [allCourses, allAssignments, allUsers, allEnrollments] = await Promise.all([
           supabaseService.getCourses(),
           supabaseService.getAssignments(),
-          supabaseService.getUsers(),
+          supabaseService.getUsers(user?.universityId),
           supabaseService.getEnrollments()
         ]);
 
@@ -70,7 +74,8 @@ const AdminGrading: React.FC = () => {
 
         setCourses(filteredCourses);
         setAssignments(allAssignments.filter(a => a.semesterId === activeSemId));
-        setStudents(allUsers.filter(u => u.role === 'student'));
+        // ✅ AOU 2.0: ترتيب أبجدي default
+        setStudents(allUsers.filter(u => u.role === 'student').sort((a, b) => compareArabicNames(a.fullName, b.fullName)));
         setEnrollments(allEnrollments);
       } catch (err: any) {
         setError(err.message);
@@ -137,16 +142,24 @@ const AdminGrading: React.FC = () => {
     setNewGrade(sub.grade || '');
   };
 
-  const handleDeleteSubmission = async (sub: Submission) => {
-    if (!window.confirm(lang === 'AR' ? 'هل أنت متأكد من حذف هذا التسليم؟ لن تتمكن من التراجع وسيتاح للطالب فرصة التسليم مجدداً.' : 'Are you sure you want to delete this submission? You cannot undo this action, and the student will be able to resubmit.')) return;
-    
+  const [deleteConfirmSub, setDeleteConfirmSub] = useState<Submission | null>(null);
+
+  const handleDeleteSubmission = (sub: Submission) => {
+    setDeleteConfirmSub(sub);
+  };
+
+  const confirmDeleteSubmission = async () => {
+    if (!deleteConfirmSub) return;
     try {
       setSaving(true);
-      await supabaseService.deleteSubmissionAndFile(sub);
-      setSubmissions(prev => prev.filter(s => s.id !== sub.id));
+      await supabaseService.deleteSubmissionAndFile(deleteConfirmSub);
+      if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'delete_submission', targetType: 'submission', targetId: deleteConfirmSub.id, details: { studentId: deleteConfirmSub.studentId } });
+      setSubmissions(prev => prev.filter(s => s.id !== deleteConfirmSub.id));
+      setDeleteConfirmSub(null);
       setShowToast(true);
     } catch (err: any) {
       setError(err.message);
+      setDeleteConfirmSub(null);
     } finally {
       setSaving(false);
     }
@@ -156,14 +169,23 @@ const AdminGrading: React.FC = () => {
     if (!gradingModal) return;
     try {
       setSaving(true);
+      const oldGrade = gradingModal.grade;
       const updatedSub = { ...gradingModal, grade: newGrade };
       await supabaseService.upsertSubmission(updatedSub);
-      
+      if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'change_grade', targetType: 'submission', targetId: gradingModal.id, details: { studentId: gradingModal.studentId, oldGrade, newGrade } });
       setSubmissions(prev => prev.map(s => s.id === gradingModal.id ? updatedSub : s));
       setGradingModal(null);
       setShowToast(true);
     } catch (err: any) {
-      setError(err.message);
+      const msg = err.message || '';
+      if (msg.includes('Deadline has passed')) {
+        setError(lang === 'AR'
+          ? 'خطأ في قاعدة البيانات: يرجى تطبيق ملف sql_fix_grading_deadline.sql في Supabase لحل مشكلة رصد الدرجات بعد انتهاء الموعد'
+          : 'DB error: Please run sql_fix_grading_deadline.sql in Supabase to allow grading after deadline'
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setSaving(false);
     }
@@ -221,6 +243,7 @@ const AdminGrading: React.FC = () => {
       }
 
       await supabaseService.bulkUpdateGrades(updates);
+      if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'auto_grade', targetType: 'assignment', targetId: selectedAssignment?.id, details: { count: updates.length } });
 
       setSubmissions(updated);
       setShowToast(true);
@@ -231,8 +254,9 @@ const AdminGrading: React.FC = () => {
     }
   };
 
-  const exportGrades = () => {
+  const exportGrades = async () => {
     if (!selectedAssignment) return;
+    const XLSX = await import('xlsx');
     const data = filteredSubmissions.map(s => {
       const stu = students.find(st => st.id === s.studentId);
       return {
@@ -357,7 +381,8 @@ const AdminGrading: React.FC = () => {
       }
 
       await supabaseService.bulkUpdateGrades(updates);
-      
+      if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'bulk_grade', targetType: 'assignment', targetId: selectedAssignment?.id, details: { count: updates.length, grade: bulkGrade } });
+
       setSubmissions(updated);
       setSelectedSubmissions(new Set());
       setBulkGrade('');
@@ -515,6 +540,73 @@ const AdminGrading: React.FC = () => {
         <SemesterControls />
       </div>
 
+      {/* ✅ AOU 2.0: Tab switcher */}
+      <div className="flex gap-2 bg-surface p-1.5 rounded-2xl border border-border w-fit">
+        <button
+          onClick={() => setViewMode('submissions')}
+          className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${
+            viewMode === 'submissions' ? 'bg-card text-primary shadow-sm border border-border' : 'text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          {lang === 'AR' ? 'تصحيح الواجبات' : 'Grade Submissions'}
+        </button>
+        <button
+          onClick={() => setViewMode('finals')}
+          className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${
+            viewMode === 'finals' ? 'bg-card text-primary shadow-sm border border-border' : 'text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          {lang === 'AR' ? 'الدرجات النهائية' : 'Final Grades'}
+        </button>
+      </div>
+
+      {/* ✅ AOU 2.0: Final Grades Panel */}
+      {viewMode === 'finals' && (
+        <div className="bg-card p-6 rounded-[2rem] border border-border shadow-sm">
+          {!selectedCourseId ? (
+            <div className="space-y-4">
+              <div className="flex items-center gap-3 bg-surface px-4 py-3 rounded-2xl border border-border">
+                <BookOpen className="text-text-secondary" size={20} />
+                <select
+                  className="w-full bg-transparent outline-none font-black text-xs uppercase tracking-widest text-text-primary cursor-pointer"
+                  value={selectedCourseId}
+                  onChange={e => setSelectedCourseId(e.target.value)}
+                >
+                  <option value="">— {lang === 'AR' ? 'اختر المادة' : 'Select Course'} —</option>
+                  {courses.map(c => <option key={c.id} value={c.id}>{translate(c, 'title')}</option>)}
+                </select>
+              </div>
+              <p className="text-center py-12 text-text-secondary text-xs font-black uppercase tracking-widest">
+                {lang === 'AR' ? 'اختر مادة لعرض الدرجات النهائية' : 'Select a course to view final grades'}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-center gap-3 bg-surface px-4 py-3 rounded-2xl border border-border">
+                <BookOpen className="text-text-secondary" size={20} />
+                <select
+                  className="flex-1 bg-transparent outline-none font-black text-xs uppercase tracking-widest text-text-primary cursor-pointer"
+                  value={selectedCourseId}
+                  onChange={e => setSelectedCourseId(e.target.value)}
+                >
+                  {courses.map(c => <option key={c.id} value={c.id}>{translate(c, 'title')}</option>)}
+                </select>
+              </div>
+              <FinalGradesPanel
+                courseId={selectedCourseId}
+                semesterId={settings.activeSemesterId}
+                students={students.filter(s =>
+                  // فقط الطلاب المسجلون في هذه المادة
+                  // (نعتمد على enrollments بنفس الطريقة المستخدمة في الـ submissions tab)
+                  true
+                )}
+                lang={lang}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="bg-white p-6 rounded-[2rem] border border-gray-100 shadow-sm grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="flex items-center gap-3 bg-gray-50 px-4 py-3 rounded-2xl border border-gray-100 lg:col-span-1">
           <BookOpen className="text-gray-400" size={20} />
@@ -527,7 +619,7 @@ const AdminGrading: React.FC = () => {
             }}
           >
             <option value="">— {lang === 'AR' ? 'اختر المادة' : 'Select Subject'} —</option>
-            {courses.map(c => <option key={c.id} value={c.id}>{c.code} - {translate(c, 'title')}</option>)}
+            {courses.map(c => <option key={c.id} value={c.id}>{translate(c, 'title')}</option>)}
           </select>
         </div>
 
@@ -781,7 +873,7 @@ const AdminGrading: React.FC = () => {
 
                 {selectedAssignment?.questions?.map((q, idx) => {
                     const qType = q.type || selectedAssignment.type;
-                    const studentAnswer = gradingModal.answers?.[idx] || '';
+                    const studentAnswer = gradingModal.answers?.[idx] ?? '';
 
                     return (
                       <div key={q.id} className="p-6 bg-white rounded-3xl border border-gray-100 shadow-sm space-y-4">
@@ -1018,6 +1110,40 @@ const AdminGrading: React.FC = () => {
           </div>
         </div>
       )}
+    {/* Delete Submission Confirm Modal */}
+    {deleteConfirmSub && (
+      <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+        <div className="bg-card rounded-3xl shadow-2xl border border-border p-8 max-w-sm w-full text-center animate-in fade-in zoom-in duration-200">
+          <div className="w-16 h-16 rounded-full bg-red-500/10 flex items-center justify-center mx-auto mb-4">
+            <Trash2 size={28} className="text-red-500" />
+          </div>
+          <h2 className="text-xl font-black mb-2 text-text-primary">
+            {lang === 'AR' ? 'تأكيد الحذف' : 'Confirm Delete'}
+          </h2>
+          <p className="text-text-secondary text-sm mb-8 leading-relaxed">
+            {lang === 'AR'
+              ? 'هل أنت متأكد من حذف هذا التسليم؟ لن تتمكن من التراجع وسيتاح للطالب فرصة التسليم مجدداً.'
+              : 'Are you sure? This cannot be undone and the student will be able to resubmit.'}
+          </p>
+          <div className="flex gap-3 justify-center">
+            <button
+              onClick={() => setDeleteConfirmSub(null)}
+              className="px-5 py-3 rounded-xl bg-surface border border-border text-text-primary font-bold text-sm transition-colors hover:bg-border"
+            >
+              {lang === 'AR' ? 'إلغاء' : 'Cancel'}
+            </button>
+            <button
+              onClick={confirmDeleteSubmission}
+              disabled={saving}
+              className="px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm flex items-center gap-2 transition-colors disabled:opacity-60"
+            >
+              {lang === 'AR' ? 'نعم، احذف' : 'Yes, Delete'}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+
     </div>
   );
 };

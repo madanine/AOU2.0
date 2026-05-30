@@ -182,11 +182,6 @@ const SupervisorDashboard: React.FC = () => {
                                     <div className="absolute top-0 left-0 right-0 h-[2px]"
                                         style={{ background: 'linear-gradient(90deg,rgba(212,175,55,0.6),rgba(212,175,55,0.15),transparent)' }} />
 
-                                    {/* Course code */}
-                                    <span className="text-[9px] font-black uppercase tracking-[.18em] opacity-60 text-primary">
-                                        {course.code}
-                                    </span>
-
                                     {/* Course name */}
                                     <div>
                                         <h3 className="font-black text-base text-text-primary leading-snug mb-0.5">

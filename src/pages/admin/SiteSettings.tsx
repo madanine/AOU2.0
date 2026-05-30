@@ -2,9 +2,10 @@
 import { useApp } from '@/App';
 import { Palette, Globe, Layout, CheckCircle, Upload, Trash2, Calendar, RotateCcw, Image as ImageIcon, Paintbrush, ShieldCheck, Moon, Sun, Monitor } from 'lucide-react';
 import { SiteSettings, ThemeSettings } from '@/types';
+import { logAudit } from '@/lib/auditLog';
 
 const AdminSiteSettings: React.FC = () => {
-  const { t, settings, updateSettings, lang } = useApp();
+  const { user, t, settings, updateSettings, lang } = useApp();
   const [activeTab, setActiveTab] = useState<'branding' | 'theme' | 'registration'>('branding');
   const [editingThemeMode, setEditingThemeMode] = useState<'light' | 'dark'>('light');
 
@@ -17,6 +18,7 @@ const AdminSiteSettings: React.FC = () => {
 
   const handleApply = () => {
     updateSettings(draftSettings);
+    if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'change_settings', targetType: 'settings', details: { maintenance: draftSettings.isMaintenanceMode } });
     setSaved(true);
     setTimeout(() => setSaved(false), 3000);
   };

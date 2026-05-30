@@ -1,16 +1,26 @@
 ﻿import React, { useState } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
+import { supabaseService } from '@/lib/supabaseService';
 import { User, Course } from '@/types';
-import { Plus, X, Save, Edit3, Trash2, Key, CheckCircle, AlertTriangle, ClipboardList, GraduationCap as GradIcon } from 'lucide-react';
+import { Plus, X, Save, Edit3, Trash2, Key, KeyRound, CheckCircle, AlertTriangle, ClipboardList, GraduationCap as GradIcon } from 'lucide-react';
+import PasswordResetModal from '@/components/PasswordResetModal';
+import { logAudit } from '@/lib/auditLog';
 
 const AdminSupervisors: React.FC = () => {
-  const { t, lang, translate, settings } = useApp();
+  const { t, lang, translate, settings, user } = useApp();
+  const isMasterAdmin = user?.universityId === 'aouadmin';
+  // ✅ admin مع full_access يقدر يغير password المشرف. permissions.passwords (وحدها) للطلاب فقط.
+  const canResetSupervisorPassword = isMasterAdmin || user?.fullAccess === true;
+  const [resetModalState, setResetModalState] = useState<{ user: User } | null>(null);
   const [users, setUsers] = useState<User[]>(storage.getUsers());
+  const [saveError, setSaveError] = useState<string>('');
 
   const activeSemId = settings.activeSemesterId;
-  const allCourses = storage.getCourses();
-  const [courses] = useState<Course[]>(allCourses.filter(c => c.semesterId === activeSemId));
+  // ✅ نُهيِّء courses مرة واحدة فقط من storage — useState initializer لا يُعاد تنفيذه
+  const [courses] = useState<Course[]>(() =>
+    storage.getCourses().filter(c => c.semesterId === activeSemId)
+  );
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
@@ -32,6 +42,7 @@ const AdminSupervisors: React.FC = () => {
 
   const openAdd = () => {
     setEditingId(null);
+    setSaveError('');
     setFormData({
       fullName: '',
       universityId: '',
@@ -48,6 +59,7 @@ const AdminSupervisors: React.FC = () => {
 
   const openEdit = (s: User) => {
     setEditingId(s.id);
+    setSaveError('');
     setFormData({
       ...s,
       supervisorPermissions: s.supervisorPermissions || {
@@ -61,11 +73,19 @@ const AdminSupervisors: React.FC = () => {
 
   const confirmDelete = async () => {
     if (!deleteId) return;
-    const updated = await storage.deleteUser(deleteId);
-    setUsers(updated);
-    setDeleteId(null);
-    setShowToast(true);
-    setTimeout(() => setShowToast(false), 3000);
+    try {
+      setSaveError('');
+      const target = users.find(u => u.id === deleteId);
+      const updated = await storage.deleteUser(deleteId);
+      if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'delete_supervisor', targetType: 'supervisor', targetId: deleteId, details: { targetName: target?.fullName } });
+      setUsers(updated);
+      setDeleteId(null);
+      setShowToast(true);
+      setTimeout(() => setShowToast(false), 3000);
+    } catch (err: any) {
+      setSaveError(err?.message || (lang === 'AR' ? 'فشل حذف المشرف' : 'Failed to delete supervisor'));
+      setDeleteId(null);
+    }
   };
 
   const toggleCourse = (courseId: string) => {
@@ -80,28 +100,76 @@ const AdminSupervisors: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSaving(true);
+    setSaveError('');
     try {
-      const payload = {
-        ...formData,
-        email: formData.email || `${formData.universityId}@aou.edu`,
-        role: 'supervisor' as const
-      };
+      const email = formData.email || `${formData.universityId}@aou.edu`;
 
-      const userToSave: User = editingId
-        ? { ...users.find(u => u.id === editingId), ...payload } as User
-        : {
-          id: crypto.randomUUID(),
-          ...payload,
+      if (!editingId) {
+        // ✅ AOU 2.0: إنشاء مشرف جديد عبر Edge Function admin-create-user
+        if (!formData.password) {
+          setSaveError(lang === 'AR' ? 'كلمة المرور مطلوبة عند إضافة مشرف جديد' : 'Password required when creating supervisor');
+          setIsSaving(false);
+          return;
+        }
+
+        const result = await supabaseService.adminCreateUser({
+          email,
+          password: formData.password,
+          userData: {
+            full_name: formData.fullName!,
+            university_id: formData.universityId!,
+            role: 'supervisor',
+            phone: formData.phone,
+            assigned_courses: formData.assignedCourses || [],
+            supervisor_permissions: formData.supervisorPermissions || null
+          }
+        });
+
+        const newSupervisor: User = {
+          id: result.user.id,
+          email,
+          fullName: formData.fullName!,
+          universityId: formData.universityId!,
+          role: 'supervisor',
+          phone: formData.phone || '',
+          assignedCourses: formData.assignedCourses || [],
+          supervisorPermissions: formData.supervisorPermissions,
+          isDisabled: false,
           createdAt: new Date().toISOString()
         };
+        setUsers([...users, newSupervisor]);
+        setIsModalOpen(false);
+        return;
+      }
+
+      // ✅ تعديل مشرف موجود
+      const existingUser = users.find(u => u.id === editingId);
+      const userToSave: User = {
+        ...existingUser,
+        ...formData,
+        email,
+        role: 'supervisor' as const,
+        password: formData.password || existingUser?.password || ''
+      } as User;
 
       const updatedList = await storage.saveUser(userToSave);
 
+      // إذا أُدخلت كلمة مرور جديدة، حدّث Auth أيضاً
+      if (formData.password && userToSave.id) {
+        await supabaseService.adminResetUserPassword(userToSave.id, formData.password);
+        if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'reset_password', targetType: 'supervisor', targetId: userToSave.id, details: { targetName: userToSave.fullName } });
+      }
+
       setUsers(updatedList);
       setIsModalOpen(false);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Save failed:', err);
-      alert(lang === 'AR' ? 'فشل حفظ البيانات في السحابة. يرجى مراجعة صلاحيات SQL.' : 'Failed to save to cloud. Please check SQL permissions.');
+      const msg = err?.message || '';
+      if (msg.includes('already exists') || msg.includes('University ID')) {
+        setSaveError(lang === 'AR' ? 'الإيميل أو الرقم الجامعي مستخدم' : 'Email or University ID already exists');
+      } else {
+        setSaveError(lang === 'AR' ? 'فشل حفظ البيانات.' : 'Failed to save.');
+      }
     } finally {
       setIsSaving(false);
     }
@@ -113,6 +181,14 @@ const AdminSupervisors: React.FC = () => {
         <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[300] bg-success text-white px-6 py-3 rounded-2xl shadow-premium flex items-center gap-2 animate-in slide-in-from-top-4">
           <CheckCircle size={18} />
           <span className="font-black text-xs uppercase tracking-widest">{lang === 'AR' ? 'تم حذف المشرف' : 'Supervisor Deleted'}</span>
+        </div>
+      )}
+
+      {saveError && (
+        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[300] bg-red-500 text-white px-6 py-3 rounded-2xl shadow-lg flex items-center gap-2 animate-in slide-in-from-top-4 max-w-sm text-center">
+          <AlertTriangle size={18} className="shrink-0" />
+          <span className="font-bold text-xs">{saveError}</span>
+          <button onClick={() => setSaveError('')} className="ml-2 opacity-70 hover:opacity-100"><X size={14} /></button>
         </div>
       )}
 
@@ -134,6 +210,15 @@ const AdminSupervisors: React.FC = () => {
                 {s.fullName.charAt(0)}
               </div>
               <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                {canResetSupervisorPassword && !isMasterAdmin && (
+                  <button
+                    onClick={() => setResetModalState({ user: s })}
+                    className="p-2 text-amber-500 bg-amber-500/10 border border-amber-500/20 rounded-lg hover:bg-amber-500/20 transition-colors"
+                    title={lang === 'AR' ? 'تغيير كلمة المرور' : 'Reset Password'}
+                  >
+                    <KeyRound size={16} />
+                  </button>
+                )}
                 <button onClick={() => openEdit(s)} className="p-2 text-text-secondary hover:text-primary bg-surface border border-border rounded-lg transition-colors"><Edit3 size={16} /></button>
                 <button onClick={() => setDeleteId(s.id)} className="p-2 text-text-secondary hover:text-red-500 bg-surface border border-border rounded-lg transition-colors"><Trash2 size={16} /></button>
               </div>
@@ -158,7 +243,7 @@ const AdminSupervisors: React.FC = () => {
                   const c = courses.find(cc => cc.id === cid);
                   return c ? (
                     <span key={cid} className="px-2.5 py-1.5 bg-surface border border-border rounded-lg text-[10px] font-bold text-text-primary">
-                      {c.code}
+                      {translate(c, 'title')}
                     </span>
                   ) : null;
                 })}
@@ -252,7 +337,6 @@ const AdminSupervisors: React.FC = () => {
                         </div>
                         <div className="min-w-0">
                           <p className="text-[11px] font-black truncate text-text-primary leading-tight">{translate(c, 'title')}</p>
-                          <p className="text-[9px] font-bold text-text-secondary mt-0.5 tracking-wider">{c.code}</p>
                         </div>
                       </button>
                     );
@@ -302,6 +386,18 @@ const AdminSupervisors: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ✅ AOU 2.0: Password Reset Modal */}
+      {resetModalState && (
+        <PasswordResetModal
+          isOpen={true}
+          onClose={() => setResetModalState(null)}
+          targetUserId={resetModalState.user.id}
+          targetUserName={resetModalState.user.fullName}
+          targetUserRole={lang === 'AR' ? 'مشرف' : 'Supervisor'}
+          lang={lang}
+        />
       )}
     </div>
   );

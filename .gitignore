@@ -12,6 +12,21 @@ dist
 dist-ssr
 *.local
 
+# Env files
+.env
+.env.*
+!.env.example
+
+# TypeScript check output
+tsc.log
+tsc_errors.txt
+*.tsbuildinfo
+
+# Local agent state (worktrees, settings, memory) — not part of the project
+.claude/
+preview*.log
+preview-check*.log
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, lazy, Suspense } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { supabaseService } from '@/lib/supabaseService';
@@ -8,9 +8,8 @@ import {
     History, FileEdit, CheckCircle, AlertCircle
 } from 'lucide-react';
 import StudentIDCard from '@/components/dashboard/StudentIDCard';
-import {
-    PieChart, Pie, Cell, Tooltip, ResponsiveContainer
-} from 'recharts';
+// ✅ الرسم البياني (recharts) lazy — لا يُحمَّل إلا عند وجود بيانات حضور
+const AttendanceDonut = lazy(() => import('@/components/dashboard/DashboardCharts').then(m => ({ default: m.AttendanceDonut })));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // STUDENT DASHBOARD — Layout: Hero Card → Stats Row → Charts → Quick Links
@@ -204,17 +203,9 @@ const StudentDashboard: React.FC = () => {
                         <div className="flex flex-col sm:flex-row items-center gap-6">
                             {/* Donut with percentage in center */}
                             <div style={{ position: 'relative', width: 200, height: 200, flexShrink: 0 }}>
-                                <ResponsiveContainer width={200} height={200}>
-                                    <PieChart>
-                                        <Pie data={attendanceData} cx="50%" cy="50%" innerRadius={68} outerRadius={90}
-                                            paddingAngle={4} dataKey="value" stroke="none" startAngle={90} endAngle={-270}>
-                                            {attendanceData.map((e, i) => <Cell key={i} fill={e.color} />)}
-                                        </Pie>
-                                        <Tooltip
-                                            contentStyle={{ borderRadius: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--card-bg)', color: 'var(--text-primary)' }}
-                                            formatter={(v: any, name: any) => [`${v} ${isAr ? 'جلسة' : 'sessions'}`, name]} />
-                                    </PieChart>
-                                </ResponsiveContainer>
+                                <Suspense fallback={<div style={{ width: 200, height: 200 }} className="rounded-full bg-surface animate-pulse" />}>
+                                    <AttendanceDonut data={attendanceData} isAr={isAr} />
+                                </Suspense>
                                 {/* Percentage centered in donut */}
                                 <div style={{
                                     position: 'absolute', inset: 0,

@@ -4,6 +4,7 @@ import { supabaseService } from '@/lib/supabaseService';
 import { Course, Assignment, Question, AssignmentQuestionType } from '@/types';
 import { Plus, Edit3, Trash2, X, Save, ClipboardList, BookOpen, Clock, AlertTriangle, CheckCircle2, Loader2, CheckCircle, FileText, ChevronDown, ChevronUp, CheckSquare, Settings, LayoutList, ToggleLeft } from 'lucide-react';
 import SemesterControls from '@/components/admin/SemesterControls';
+import { logAudit } from '@/lib/auditLog';
 
 type Tab = 'settings' | 'builder';
 
@@ -144,8 +145,10 @@ const AdminAssignments: React.FC = () => {
       message: lang === 'AR' ? 'هل أنت متأكد من حذف هذا التكليف؟ سيتم حذف جميع إجابات الطلاب المرتبطة به.' : 'Are you sure you want to delete this assignment? All related student submissions will also be deleted.',
       onConfirm: async () => {
         try {
+          const assignment = assignments.find(a => a.id === id);
           await supabaseService.deleteAssignment(id);
           setAssignments(assignments.filter(a => a.id !== id));
+          if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'delete_assignment', targetType: 'assignment', targetId: id, details: { targetName: assignment?.title } });
           setSuccess(lang === 'AR' ? 'تم الحذف بنجاح' : 'Deleted successfully');
         } catch (err: any) {
           setError(err.message);
@@ -208,6 +211,7 @@ const AdminAssignments: React.FC = () => {
 
         await supabaseService.updateAssignment(editingId, updated);
         setAssignments(assignments.map(a => a.id === editingId ? updated : a));
+        if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'edit_assignment', targetType: 'assignment', targetId: editingId, details: { targetName: updated.title } });
         setSuccess(lang === 'AR' ? 'تم تحديث التكليف بنجاح' : 'Assignment updated successfully');
       } else {
         // Create new
@@ -228,6 +232,7 @@ const AdminAssignments: React.FC = () => {
 
         await supabaseService.createAssignment(newAssignment);
         setAssignments([...assignments, newAssignment]);
+        if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'create_assignment', targetType: 'assignment', targetId: newAssignment.id, details: { targetName: newAssignment.title } });
         setSuccess(lang === 'AR' ? 'تم إنشاء التكليف بنجاح' : 'Assignment created successfully');
       }
 
@@ -270,7 +275,7 @@ const AdminAssignments: React.FC = () => {
             onChange={e => setSelectedCourseId(e.target.value)}
           >
             <option value="">— {lang === 'AR' ? 'اختر المادة' : 'Select Subject'} —</option>
-            {courses.map(c => <option key={c.id} value={c.id}>{c.code} - {translate(c, 'title')}</option>)}
+            {courses.map(c => <option key={c.id} value={c.id}>{translate(c, 'title')}</option>)}
           </select>
         </div>
 

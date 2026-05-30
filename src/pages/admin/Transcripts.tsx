@@ -2,11 +2,18 @@
 import { useApp } from '@/App';
 import { supabaseService } from '@/lib/supabaseService';
 import { Semester, SemesterTranscript, User } from '@/types';
-import { Loader2, CheckCircle, AlertTriangle, Unlock, Lock, GraduationCap, Users, Trash2, Eye } from 'lucide-react';
+import { Loader2, CheckCircle, AlertTriangle, Unlock, Lock, GraduationCap, Users, Trash2, Eye, Archive, ArchiveRestore, ClipboardCheck, X } from 'lucide-react';
+import { compareArabicNames } from '@/lib/sortUtils';
+import { logAudit } from '@/lib/auditLog';
+import { PrepublishReport } from '@/types';
 
 const AdminTranscripts: React.FC = () => {
-    const { lang } = useApp();
+    const { user, lang } = useApp();
     const isAR = lang === 'AR';
+    // الأرشفة متاحة للحسابات المخوّلة فقط (دون ذكر الحساب الأعلى في الواجهة)
+    const canArchive = user?.universityId === 'aouadmin' || user?.fullAccess !== false;
+    const [prepublish, setPrepublish] = useState<{ sem: Semester; report: PrepublishReport } | null>(null);
+    const [checkingId, setCheckingId] = useState('');
 
     const [semesters, setSemesters] = useState<Semester[]>([]);
     const [releasedMap, setReleasedMap] = useState<Record<string, boolean>>({});
@@ -26,7 +33,7 @@ const AdminTranscripts: React.FC = () => {
         try {
             const [sem, st] = await Promise.all([supabaseService.getSemesters(), supabaseService.getUsers()]);
             setSemesters(sem);
-            setStudents(st.filter(s => s.role === 'student'));
+            setStudents(st.filter(s => s.role === 'student').sort((a, b) => compareArabicNames(a.fullName, b.fullName)));
 
             const rMap: Record<string, boolean> = {};
             for (const s of sem) {
@@ -49,6 +56,7 @@ const AdminTranscripts: React.FC = () => {
         try {
             await supabaseService.releaseSemester(semester.id, semester.name);
             setReleasedMap(prev => ({ ...prev, [semester.id]: true }));
+            if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'release_transcript', targetType: 'semester', targetId: semester.id, details: { targetName: semester.name } });
             setSuccess(isAR ? `تم اعتماد الفصل "${semester.name}" بنجاح` : `Semester "${semester.name}" released successfully`);
             setTimeout(() => setSuccess(''), 3000);
         } catch (e: any) { setError(e.message); }
@@ -61,9 +69,36 @@ const AdminTranscripts: React.FC = () => {
         try {
             await supabaseService.deleteSemesterTranscript(semester.id);
             setReleasedMap(prev => ({ ...prev, [semester.id]: false }));
+            if (user) logAudit({ adminId: user.id, adminName: user.fullName, action: 'unrelease_transcript', targetType: 'semester', targetId: semester.id, details: { targetName: semester.name } });
             setSuccess(isAR ? 'تم إلغاء الاعتماد' : 'Release removed');
             setTimeout(() => setSuccess(''), 3000);
         } catch (e: any) { setError(e.message); }
+        setSaving('');
+    };
+
+    const runPrepublish = async (sem: Semester) => {
+        setCheckingId(sem.id); setError('');
+        try {
+            const report = await supabaseService.prepublishCheck(sem.id);
+            setPrepublish({ sem, report });
+        } catch (e: any) { setError(e.message); }
+        setCheckingId('');
+    };
+
+    const toggleArchive = async (sem: Semester) => {
+        const archiving = !sem.isArchived;
+        if (!confirm(archiving
+            ? (isAR ? `أرشفة الفصل "${sem.name}"؟ سيصبح للقراءة فقط.` : `Archive "${sem.name}"? It becomes read-only.`)
+            : (isAR ? `إلغاء أرشفة الفصل "${sem.name}"؟` : `Unarchive "${sem.name}"?`))) return;
+        setSaving(sem.id); setError('');
+        try {
+            await supabaseService.setSemesterArchived(sem.id, archiving);
+            setSemesters(prev => prev.map(s => s.id === sem.id ? { ...s, isArchived: archiving } : s));
+            setSuccess(archiving ? (isAR ? 'تم أرشفة الفصل' : 'Semester archived') : (isAR ? 'تم إلغاء الأرشفة' : 'Semester unarchived'));
+            setTimeout(() => setSuccess(''), 3000);
+        } catch (e: any) {
+            setError(e?.message === 'forbidden' ? (isAR ? 'هذه العملية متاحة للحسابات المخوّلة فقط' : 'This operation is restricted to authorized accounts') : e.message);
+        }
         setSaving('');
     };
 
@@ -85,6 +120,39 @@ const AdminTranscripts: React.FC = () => {
         <div className="max-w-6xl mx-auto space-y-8 animate-in fade-in duration-500 pb-10" dir={isAR ? 'rtl' : 'ltr'}>
             {error && <div className="bg-red-500/10 border border-red-500/20 text-red-600 px-6 py-4 rounded-2xl flex items-center gap-3 shadow-sm"><AlertTriangle size={20} /><span className="font-bold text-sm flex-1">{error}</span><button onClick={() => setError('')} className="p-1 hover:bg-black/5 rounded-lg transition-colors"><Unlock size={16} className="opacity-0" />×</button></div>}
             {success && <div className="bg-success/10 border border-success/20 text-success px-6 py-4 rounded-2xl flex items-center gap-3 shadow-sm"><CheckCircle size={20} /><span className="font-bold text-sm">{success}</span></div>}
+
+            {prepublish && (
+                <div className="fixed inset-0 z-[210] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" dir={isAR ? 'rtl' : 'ltr'}>
+                    <div className="bg-card w-full max-w-md rounded-[2rem] border border-border shadow-2xl overflow-hidden">
+                        <div className="p-5 border-b border-border flex justify-between items-center bg-surface">
+                            <h2 className="text-base font-black text-text-primary">{isAR ? `فحص قبل النشر — ${prepublish.sem.name}` : `Pre-publish — ${prepublish.sem.name}`}</h2>
+                            <button onClick={() => setPrepublish(null)} className="text-text-secondary hover:text-red-500"><X size={20} /></button>
+                        </div>
+                        <div className="p-5 space-y-3">
+                            {prepublish.report.ready ? (
+                                <div className="p-4 bg-success/10 border border-success/20 rounded-2xl flex items-center gap-3 text-success">
+                                    <CheckCircle size={22} /><p className="font-black text-sm">{isAR ? 'كل شيء سليم — النتائج جاهزة للنشر' : 'All clear — ready to publish'}</p>
+                                </div>
+                            ) : (
+                                <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center gap-3 text-amber-600">
+                                    <AlertTriangle size={22} /><p className="font-black text-sm">{isAR ? 'توجد مشاكل تحتاج مراجعة قبل النشر' : 'Issues need attention before publishing'}</p>
+                                </div>
+                            )}
+                            {[
+                                { label: isAR ? 'الطلاب المسجّلون' : 'Enrolled students', val: prepublish.report.enrolled, warn: false },
+                                { label: isAR ? 'تسليمات غير مرصودة' : 'Ungraded submissions', val: prepublish.report.ungraded_submissions, warn: prepublish.report.ungraded_submissions > 0 },
+                                { label: isAR ? 'اختبارات بدون إعلان نتائج' : 'Exams results not released', val: prepublish.report.exams_unreleased, warn: prepublish.report.exams_unreleased > 0 },
+                                { label: isAR ? 'درجات نهائية ناقصة' : 'Missing final grades', val: prepublish.report.missing_final_grades, warn: prepublish.report.missing_final_grades > 0 },
+                            ].map((row, i) => (
+                                <div key={i} className="flex items-center justify-between px-4 py-2.5 bg-surface border border-border rounded-xl">
+                                    <span className="text-xs font-bold text-text-primary">{row.label}</span>
+                                    <span className={`text-sm font-black ${row.warn ? 'text-red-500' : 'text-text-secondary'}`}>{row.val}</span>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            )}
 
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                 <div>
@@ -114,11 +182,23 @@ const AdminTranscripts: React.FC = () => {
                                             {isReleased ? <CheckCircle size={20} /> : <Lock size={20} />}
                                         </div>
                                         <div>
-                                            <p className="font-black text-text-primary text-sm">{sem.name}</p>
+                                            <p className="font-black text-text-primary text-sm flex items-center gap-2">{sem.name}
+                                                {sem.isArchived && <span className="px-2 py-0.5 rounded-md bg-text-secondary/10 text-text-secondary text-[8px] font-black uppercase">{isAR ? 'مؤرشف' : 'Archived'}</span>}
+                                            </p>
                                             <p className={`text-[10px] uppercase font-black tracking-widest mt-1 ${isReleased ? 'text-success' : 'text-text-secondary'}`}>{isReleased ? (isAR ? 'معتمد' : 'Released') : (isAR ? 'غير معتمد' : 'Not released')}</p>
                                         </div>
                                     </div>
-                                    <div className="flex gap-2 w-full sm:w-auto">
+                                    <div className="flex gap-2 w-full sm:w-auto flex-wrap">
+                                        <button className={`${btn} bg-surface border border-border text-text-primary hover:border-primary text-[10px]`} onClick={() => runPrepublish(sem)} disabled={!!saving || checkingId === sem.id}>
+                                            {checkingId === sem.id ? <Loader2 className="animate-spin" size={16} /> : <ClipboardCheck size={16} />}
+                                            {isAR ? 'فحص قبل النشر' : 'Pre-check'}
+                                        </button>
+                                        {canArchive && (
+                                            <button className={`${btn} bg-surface border border-border text-text-secondary hover:border-primary text-[10px]`} onClick={() => toggleArchive(sem)} disabled={!!saving}>
+                                                {sem.isArchived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
+                                                {sem.isArchived ? (isAR ? 'إلغاء الأرشفة' : 'Unarchive') : (isAR ? 'أرشفة' : 'Archive')}
+                                            </button>
+                                        )}
                                         {isReleased ? (
                                             <button className={`${btn} w-full sm:w-auto bg-surface border border-red-500/20 text-red-500 hover:bg-red-500 hover:text-white`} onClick={() => unreleaseS(sem)} disabled={!!saving}>
                                                 {isSaving ? <Loader2 className="animate-spin" size={16} /> : <Trash2 size={16} />}

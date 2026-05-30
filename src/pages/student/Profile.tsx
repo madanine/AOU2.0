@@ -1,7 +1,9 @@
 
 import React, { useRef, useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
+import { supabase } from '@/lib/supabase';
 import { supabaseService } from '@/lib/supabaseService';
 import {
   Smartphone, GraduationCap, Mail, Fingerprint, Save,
@@ -80,10 +82,11 @@ const Profile: React.FC = () => {
     setAvatarUploading(true);
     try {
       const url = await supabaseService.uploadAvatar(user.id, file);
-      setAvatarUrl(url);
       const updatedUser = { ...user!, avatarUrl: url };
+      setAvatarUrl(url);
       setUser(updatedUser);
       storage.setAuthUser(updatedUser);
+      await storage.saveUser(updatedUser);
       setMessage({ text: lang === 'AR' ? 'تم تحديث الصورة بنجاح' : 'Profile photo updated!', type: 'success' });
       setTimeout(() => setMessage(null), 3000);
     } catch (err) {
@@ -139,41 +142,86 @@ const Profile: React.FC = () => {
   };
 
   // ── Change password ───────────────────────────────────────────────────────
-  const handleChangePassword = (e: React.FormEvent) => {
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+
+  const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (passwordData.currentPassword !== user?.password) {
-      setMessage({ text: lang === 'AR' ? 'كلمة المرور الحالية غير صحيحة' : 'Invalid current password', type: 'error' });
-      return;
-    }
+    // 1. تحقق من تطابق الجديدة مع التأكيد
     if (passwordData.newPassword !== passwordData.confirmNewPassword) {
       setMessage({ text: lang === 'AR' ? 'كلمات المرور غير متطابقة' : 'Passwords do not match', type: 'error' });
       return;
     }
 
-    if (isSubAdmin) {
-      const subAdmins = JSON.parse(localStorage.getItem('subAdmins') || '[]');
-      const updated = subAdmins.map((a: any) =>
-        a.id === user?.id ? { ...a, password: passwordData.newPassword } : a
-      );
-      localStorage.setItem('subAdmins', JSON.stringify(updated));
-      const updatedUser = { ...user!, password: passwordData.newPassword };
-      setUser(updatedUser);
-      storage.setAuthUser(updatedUser);
-    } else {
-      const users = storage.getUsers();
-      const updated = users.map(u =>
-        u.id === user?.id ? { ...u, password: passwordData.newPassword } : u
-      );
-      storage.setUsers(updated);
-      const updatedUser = { ...user!, password: passwordData.newPassword };
-      setUser(updatedUser);
-      storage.setAuthUser(updatedUser);
+    // 2. تحقق من الحد الأدنى للطول
+    if (passwordData.newPassword.length < 6) {
+      setMessage({ text: lang === 'AR' ? 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' : 'Password must be at least 6 characters', type: 'error' });
+      return;
     }
 
-    setPasswordData({ currentPassword: '', newPassword: '', confirmNewPassword: '' });
-    setMessage({ text: lang === 'AR' ? 'تم تحديث كلمة المرور بنجاح' : t.changesApplied, type: 'success' });
-    setTimeout(() => setMessage(null), 3000);
+    setIsChangingPassword(true);
+    try {
+      // ✅ AOU 2.0+: تحقق من الباسوورد الحالي عبر RPC verify_my_password
+      //    قبل: signInWithPassword كان يُطلق SIGNED_IN event ثاني → race condition
+      try {
+        const valid = await supabaseService.verifyMyPassword(passwordData.currentPassword);
+        if (!valid) {
+          setMessage({ text: lang === 'AR' ? 'كلمة المرور الحالية غير صحيحة' : 'Invalid current password', type: 'error' });
+          setIsChangingPassword(false);
+          setTimeout(() => setMessage(null), 3000);
+          return;
+        }
+      } catch (verifyErr: any) {
+        // Fallback لو RPC غير موجودة (قبل migration 15)
+        const isMissingRpc = verifyErr?.code === 'PGRST202' ||
+          (typeof verifyErr?.message === 'string' && verifyErr.message.toLowerCase().includes('not exist'));
+        if (!isMissingRpc) throw verifyErr;
+
+        if (user?.email) {
+          const { error: verifyErr2 } = await supabase.auth.signInWithPassword({
+            email: user.email,
+            password: passwordData.currentPassword
+          });
+          if (verifyErr2) {
+            setMessage({ text: lang === 'AR' ? 'كلمة المرور الحالية غير صحيحة' : 'Invalid current password', type: 'error' });
+            setIsChangingPassword(false);
+            setTimeout(() => setMessage(null), 3000);
+            return;
+          }
+        }
+      }
+
+      // 3. حدّث Supabase Auth (المصدر الرسمي للـ password)
+      const { error: authError } = await supabase.auth.updateUser({
+        password: passwordData.newPassword
+      });
+      if (authError) throw authError;
+
+      // 4. حدّث profile_passwords (لـ aouadmin view)
+      if (user?.id) {
+        try {
+          await supabase.rpc('update_user_password', {
+            p_target_user_id: user.id,
+            p_new_password: passwordData.newPassword
+          });
+        } catch (e) {
+          console.warn('Failed to update profile_passwords:', e);
+        }
+      }
+
+      // 5. حدّث الجلسة المحلية — بدون تخزين password نصاً (أمان)
+      const { password: _removed, ...safeUser } = user!;
+      setUser(safeUser as any);
+      storage.setAuthUser(safeUser as any);
+
+      setPasswordData({ currentPassword: '', newPassword: '', confirmNewPassword: '' });
+      setMessage({ text: lang === 'AR' ? 'تم تحديث كلمة المرور بنجاح' : 'Password updated successfully', type: 'success' });
+    } catch (err: any) {
+      setMessage({ text: err.message || (lang === 'AR' ? 'فشل تحديث كلمة المرور' : 'Failed to update password'), type: 'error' });
+    } finally {
+      setIsChangingPassword(false);
+      setTimeout(() => setMessage(null), 3000);
+    }
   };
 
   // ── render ────────────────────────────────────────────────────────────────
@@ -181,13 +229,20 @@ const Profile: React.FC = () => {
     <div className="max-w-4xl mx-auto space-y-8 animate-in fade-in duration-500 pb-20">
 
       {/* Page title */}
-      <div>
-        <h1 className="text-3xl font-black tracking-tight text-text-primary">{t.profile}</h1>
-        <p className="font-medium mt-1 text-text-secondary">
-          {isSubAdmin
-            ? (lang === 'AR' ? 'إدارة كلمة المرور الخاصة بك' : 'Manage your account security')
-            : (lang === 'AR' ? 'إدارة معلومات حسابك' : 'Manage your account information and security')}
-        </p>
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-3xl font-black tracking-tight text-text-primary">{t.profile}</h1>
+          <p className="font-medium mt-1 text-text-secondary">
+            {isSubAdmin
+              ? (lang === 'AR' ? 'إدارة كلمة المرور الخاصة بك' : 'Manage your account security')
+              : (lang === 'AR' ? 'إدارة معلومات حسابك' : 'Manage your account information and security')}
+          </p>
+        </div>
+        {user?.role === 'student' && (
+          <Link to="/student/requests" className="px-5 py-2.5 bg-surface border border-border text-text-primary font-black rounded-2xl text-[10px] uppercase tracking-widest hover:border-primary transition-all">
+            {lang === 'AR' ? 'طلب تعديل البيانات' : 'Request Data Edit'}
+          </Link>
+        )}
       </div>
 
       {/* Toast message */}
@@ -228,6 +283,8 @@ const Profile: React.FC = () => {
                         src={avatarUrl}
                         alt="Profile"
                         className="w-full h-full object-cover"
+                        loading="lazy"
+                        decoding="async"
                       />
                     ) : (
                       <span>{user?.fullName?.charAt(0)?.toUpperCase()}</span>
@@ -545,9 +602,13 @@ const Profile: React.FC = () => {
               <div className="pt-4">
                 <button
                   type="submit"
-                  className="w-full py-4 bg-gold-gradient text-white font-black rounded-xl shadow-premium hover:shadow-premium-hover hover:-translate-y-0.5 active:translate-y-0 transition-all text-xs uppercase tracking-widest"
+                  disabled={isChangingPassword}
+                  className="w-full py-4 bg-gold-gradient text-white font-black rounded-xl shadow-premium hover:shadow-premium-hover hover:-translate-y-0.5 active:translate-y-0 transition-all text-xs uppercase tracking-widest disabled:opacity-60 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
-                  {t.save || (lang === 'AR' ? 'حفظ' : 'Save')}
+                  {isChangingPassword
+                    ? (lang === 'AR' ? 'جاري التحديث...' : 'Updating...')
+                    : (t.save || (lang === 'AR' ? 'حفظ' : 'Save'))
+                  }
                 </button>
               </div>
             </form>

@@ -3,10 +3,17 @@ import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { supabaseService } from '@/lib/supabaseService';
 import { BookMarked, Calendar } from 'lucide-react';
+import StudentLiveGrades from '@/components/StudentLiveGrades';
  
 const MyCourses: React.FC = () => {
   const { user, t, translate, settings } = useApp();
   const [groupedCourses, setGroupedCourses] = React.useState<{ current: any[], previous: { semesterName: string, courses: any[] }[] }>({ current: [], previous: [] });
+
+  // ✅ Memoized — يُحسب فقط عند تغيير activeSemesterId أو groupedCourses (المؤشر على تحديث البيانات)
+  const activeSemesterName = React.useMemo(() => {
+    if (!settings.activeSemesterId) return null;
+    return storage.getSemesters().find(s => s.id === settings.activeSemesterId)?.name;
+  }, [settings.activeSemesterId, groupedCourses]);
  
   const buildCourses = React.useCallback((enrollments: any[], courses: any[], semesters: any[]) => {
     const activeSemId = settings.activeSemesterId;
@@ -96,15 +103,27 @@ const MyCourses: React.FC = () => {
         </p>
       </div>
  
+      {/* ✅ AOU 2.0: Live Grades للطالب */}
+      {user?.id && groupedCourses.current.length > 0 && (
+        <div className="bg-card rounded-[2rem] p-6 border border-border shadow-sm">
+          <StudentLiveGrades
+            studentId={user.id}
+            courses={groupedCourses.current}
+            lang={storage.getLanguage()}
+            translateCourse={translate}
+          />
+        </div>
+      )}
+
       {/* Current Semester Section */}
       <div className="space-y-6">
         <div className="flex items-center gap-3">
           <h2 className="text-xl font-black text-[var(--primary)] uppercase tracking-tight">
             {storage.getLanguage() === 'AR' ? 'مواد الفصل الحالي' : 'Current Semester Courses'}
           </h2>
-          {settings.activeSemesterId && (
+          {activeSemesterName && (
             <span className="px-3 py-1 bg-primary/10 text-primary text-[10px] font-black rounded-full">
-              {storage.getSemesters().find(s => s.id === settings.activeSemesterId)?.name}
+              {activeSemesterName}
             </span>
           )}
         </div>
@@ -113,7 +132,7 @@ const MyCourses: React.FC = () => {
           {groupedCourses.current.map(course => (
             <div key={course.id} className="bg-[var(--card-bg)] rounded-[2rem] p-6 border border-[var(--border-color)] shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4 transition-all hover:shadow-xl group">
               <div className="flex items-center gap-5">
-                <div className="w-14 h-14 rounded-2xl bg-card/20 flex items-center justify-center text-black shadow-inner">
+                <div className="w-14 h-14 rounded-2xl bg-primary/10 flex items-center justify-center text-primary shadow-inner">
                   <BookMarked size={28} />
                 </div>
                 <div>
@@ -121,8 +140,6 @@ const MyCourses: React.FC = () => {
                     {translate(course, 'title')}
                   </h3>
                   <div className="flex items-center gap-3 text-[10px] font-black uppercase tracking-widest mt-1" style={{ color: 'var(--text-secondary)' }}>
-                    <span style={{ color: 'var(--text-primary)' }}>{course.code}</span>
-                    <span>•</span>
                     <span style={{ color: 'var(--text-secondary)' }}>{translate(course, 'doctor')}</span>
                   </div>
                 </div>
@@ -174,8 +191,8 @@ const MyCourses: React.FC = () => {
           ))}
  
           {groupedCourses.current.length === 0 && (
-            <div className="text-center py-24 bg-[var(--card-bg)] rounded-[2.5rem] border border-dashed border-black/20">
-              <BookMarked className="mx-auto text-black/20 mb-6" size={64} />
+            <div className="text-center py-24 bg-[var(--card-bg)] rounded-[2.5rem] border border-dashed border-border">
+              <BookMarked className="mx-auto text-text-secondary opacity-30 mb-6" size={64} />
               <p className="font-black text-xs uppercase tracking-widest" style={{ color: 'var(--text-secondary)' }}>{t.noData}</p>
             </div>
           )}
@@ -202,7 +219,7 @@ const MyCourses: React.FC = () => {
                     <div>
                       <h4 className="font-bold text-sm" style={{ color: 'var(--text-primary)' }}>{translate(course, 'title')}</h4>
                       <p className="text-[10px] uppercase font-black mt-1" style={{ color: 'var(--text-secondary)' }}>
-                        {course.code} • {translate(course, 'doctor')}
+                        {translate(course, 'doctor')}
                       </p>
                     </div>
                     <span className="px-3 py-1 bg-border dark:bg-black/20 rounded-lg text-[10px] font-black text-text-secondary">

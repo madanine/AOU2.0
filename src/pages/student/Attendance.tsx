@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '@/App';
 import { storage } from '@/lib/storage';
 import { BookMarked, ChevronRight, X, Calendar, CheckCircle2, XCircle, Clock, Star, User } from 'lucide-react';
@@ -6,7 +6,7 @@ import { BookMarked, ChevronRight, X, Calendar, CheckCircle2, XCircle, Clock, St
 const Attendance: React.FC = () => {
   const { user, translate, lang, settings } = useApp();
   const [selectedCourse, setSelectedCourse] = useState<string | null>(null);
-  
+
   // Real-time synchronization: listen for storage updates (silent sync)
   const [lastUpdate, setLastUpdate] = React.useState(0);
   useEffect(() => {
@@ -15,19 +15,26 @@ const Attendance: React.FC = () => {
     return () => unsubscribe();
   }, []);
 
+  const [syncError, setSyncError] = useState(false);
+
   // On mount: force a fresh sync from Supabase so the student always
   // sees the latest attendance data — even if Realtime didn't fire.
   useEffect(() => {
     if (user?.id) {
-      (storage as any).syncStudentAttendance(user.id);
+      (storage as any).syncStudentAttendance(user.id).catch(() => setSyncError(true));
     }
   }, [user?.id]);
 
-  const enrollments = storage.getEnrollments().filter(e => e.studentId === user?.id);
-  const courses = storage.getCourses();
-  const attendance = storage.getAttendance();
-  const participation = storage.getParticipation();
-  const semesters = storage.getSemesters();
+  // ✅ Memoized storage reads — تتحدث فقط عند تغيير البيانات أو المستخدم
+  // (lastUpdate يتغير عبر storage.subscribe عند أي تحديث فعلي)
+  const enrollments = useMemo(
+    () => storage.getEnrollments().filter(e => e.studentId === user?.id),
+    [user?.id, lastUpdate]
+  );
+  const courses = useMemo(() => storage.getCourses(), [lastUpdate]);
+  const attendance = useMemo(() => storage.getAttendance(), [lastUpdate]);
+  const participation = useMemo(() => storage.getParticipation(), [lastUpdate]);
+  const semesters = useMemo(() => storage.getSemesters(), [lastUpdate]);
 
   const activeSemId = settings.activeSemesterId;
 
@@ -51,23 +58,44 @@ const Attendance: React.FC = () => {
 
   const myAttendance = uniqueEnrollments.flatMap(e => {
     const course = courses.find(c => c.id === e.courseId);
-    if (!course) return []; // guard — flatMap drops empty arrays, TypeScript infers type correctly
-    const records: (boolean | null)[] = (attendance[course.id]?.[user?.id || '']) || Array(12).fill(null);
+    if (!course) return [];
+
+    // ✅ AOU 2.0: عدد المحاضرات + توزيع الدرجات ديناميكي
+    const semester = semesters.find(s => s.id === (course.semesterId || e.semesterId));
+    const effectiveLectureCount = course.lectureCount ?? semester?.lectureCount ?? 12;
+    const effectiveScheme = course.gradingScheme ?? semester?.gradingScheme ?? {
+      attendance: 20, participation: 5, assignments: 25, final: 50
+    };
+
+    const records: (boolean | null)[] = (attendance[course.id]?.[user?.id || ''])
+      || Array(effectiveLectureCount).fill(null);
 
     const presentCount = records.filter(r => r === true).length;
     const absentCount = records.filter(r => r === false).length;
     const recordedCount = presentCount + absentCount;
-    const unrecordedCount = 12 - recordedCount;
-    const attendanceGrade = unrecordedCount === 0 ? Math.max(0, 20 - (absentCount * 2)) : null;
+    const unrecordedCount = effectiveLectureCount - recordedCount;
+    // الحضور = max(0, درجة_الحضور - (غيابات × 2))
+    const attendanceGrade = unrecordedCount === 0
+      ? Math.max(0, effectiveScheme.attendance - (absentCount * 2))
+      : null;
 
-    const partRecords: (boolean | null)[] = (participation[course.id]?.[user?.id || '']) || Array(12).fill(null);
-    const participationGrade = Math.min(partRecords.filter(r => r === true).length, 10);
-    const percentage = Math.round((presentCount / 12) * 100);
+    const partRecords: (boolean | null)[] = (participation[course.id]?.[user?.id || ''])
+      || Array(effectiveLectureCount).fill(null);
+    // المشاركة = (المشاركات / المحاضرات) × درجة المشاركة
+    const partCount = partRecords.filter(r => r === true).length;
+    const participationGrade = effectiveLectureCount > 0
+      ? Math.round((partCount / effectiveLectureCount) * effectiveScheme.participation * 10) / 10
+      : 0;
+    const percentage = effectiveLectureCount > 0
+      ? Math.round((presentCount / effectiveLectureCount) * 100)
+      : 0;
 
     return [{
       course, presentCount, absentCount, unrecordedCount, recordedCount,
       attendanceGrade, percentage, records, participationGrade, partRecords,
-      semesterId: e.semesterId
+      semesterId: e.semesterId,
+      effectiveLectureCount,
+      effectiveScheme,
     }];
   });
 
@@ -107,6 +135,12 @@ const Attendance: React.FC = () => {
   return (
     <div className="max-w-5xl mx-auto space-y-10 animate-in fade-in slide-in-from-bottom-4 duration-700 pb-20">
 
+      {syncError && (
+        <div className="p-3 rounded-xl border border-amber-500/20 bg-amber-500/10 text-amber-600 text-xs font-bold text-center">
+          {lang === 'AR' ? 'تعذر تحديث البيانات — تُعرض نسخة مخزنة' : 'Could not sync — showing cached data'}
+        </div>
+      )}
+
       {/* Header Section */}
       <div className="bg-card p-6 md:p-8 rounded-3xl border border-border shadow-sm flex flex-col md:flex-row justify-between items-start md:items-center gap-4 relative overflow-hidden">
         <div className="absolute right-0 top-0 w-64 h-64 bg-success/10 rounded-full blur-3xl -mr-20 -mt-20 opacity-60 pointer-events-none" />
@@ -138,13 +172,12 @@ const Attendance: React.FC = () => {
             <div className="grid grid-cols-1 gap-4">
               {currentSemesterAttendance.map(({ course, presentCount, absentCount, unrecordedCount, recordedCount, attendanceGrade, participationGrade, percentage }, idx) => {
                 // Ensure score increases progressively out of 20 based on total 12 sessions
-                const currentAttendanceScore = Math.round((presentCount / 12) * 20);
+                const currentAttendanceScore = Math.max(0, 20 - (absentCount * 2));
                 return (
                   <div key={course.id} style={{ animationDelay: `${idx * 100}ms` }} className="bg-card rounded-2xl p-5 md:p-6 border border-border shadow-sm hover:shadow-md transition-shadow group flex flex-col lg:flex-row lg:items-center justify-between gap-5 animate-in slide-in-from-bottom-2 fill-mode-both">
 
                     {/* Course Info */}
                     <div className="flex-1 w-full lg:w-auto">
-                      <p className="text-[10px] md:text-xs font-bold text-primary uppercase tracking-widest mb-1">{course.code}</p>
                       <h3 className="text-lg md:text-xl font-black text-text-primary leading-tight">{translate(course, 'title')}</h3>
                       <div className="text-xs md:text-sm font-bold text-text-secondary mt-1.5 flex items-center gap-1.5">
                         <div className="w-5 h-5 rounded-full bg-surface flex items-center justify-center">
@@ -231,12 +264,11 @@ const Attendance: React.FC = () => {
 
                   <div className="grid grid-cols-1 gap-4 opacity-80 filter saturate-50 hover:saturate-100 transition-all">
                     {semesterAttendance.map(({ course, presentCount, absentCount, unrecordedCount, recordedCount, attendanceGrade, participationGrade, percentage }) => {
-                      const currentAttendanceScore = Math.round((presentCount / 12) * 20);
+                      const currentAttendanceScore = Math.max(0, 20 - (absentCount * 2));
                       return (
                         <div key={course.id} className="bg-card rounded-2xl p-5 md:p-6 border border-border shadow-sm hover:shadow-md transition-shadow flex flex-col lg:flex-row lg:items-center justify-between gap-5">
 
                           <div className="flex-1 w-full lg:w-auto">
-                            <p className="text-[10px] md:text-xs font-bold text-primary uppercase tracking-widest mb-1">{course.code}</p>
                             <h3 className="text-lg md:text-xl font-black text-text-primary leading-tight">{translate(course, 'title')}</h3>
                             <div className="text-xs md:text-sm font-bold text-text-secondary mt-1.5 flex items-center gap-1.5">
                               <div className="w-5 h-5 rounded-full bg-surface flex items-center justify-center">
@@ -314,7 +346,6 @@ const Attendance: React.FC = () => {
             <div className="p-6 border-b border-border flex items-center justify-between bg-surface/50">
               <div>
                 <h3 className="text-xl font-black text-text-primary">{translate(activeCourse.course, 'title')}</h3>
-                <p className="text-sm font-bold text-text-secondary mt-1">{activeCourse.course.code}</p>
               </div>
               <button onClick={() => setSelectedCourse(null)} className="w-10 h-10 bg-card border border-border text-text-secondary hover:bg-surface hover:text-text-primary rounded-full flex items-center justify-center transition-colors">
                 <X size={20} />
@@ -332,7 +363,7 @@ const Attendance: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {Array.from({ length: 12 }).map((_, i) => {
+                  {Array.from({ length: activeCourse.effectiveLectureCount }).map((_, i) => {
                     const status = activeCourse.records[i];
                     const participationStatus = activeCourse.partRecords[i];
                     return (
